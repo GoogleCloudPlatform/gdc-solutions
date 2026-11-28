@@ -16,10 +16,11 @@
 #   1. a2a-direct-pod-bypass-probe runs with adk-ops-orchestrator's exact eBPF
 #      NetworkPolicy identity (app.kubernetes.io/component=adk-ops-orchestrator)
 #      and verifies direct HTTP (:8080) calls to Service/adk-agent time out.
-#   2. a2a-mtls-ingress-bypass-probe connects directly to in-cluster
-#      agent-ingress-envoy (:8443) and verifies Envoy's TLS 1.3 mTLS listener
-#      rejects both unauthenticated TLS handshakes and rogue client certificates
-#      spoofing SAN apigee-runtime.apigee.hybrid-agents.internal.
+#   2. a2a-mtls-ingress-bypass-probe verifies that in-cluster bypass to
+#      agent-ingress-envoy (:8443) is blocked for both unauthenticated TLS
+#      handshakes and rogue client certificates spoofing SAN
+#      apigee-runtime.apigee.hybrid-agents.internal, and reports which layer
+#      enforced it (networkpolicy_connect_timeout vs tls_handshake_rejected).
 apiVersion: batch/v1
 kind: Job
 metadata:

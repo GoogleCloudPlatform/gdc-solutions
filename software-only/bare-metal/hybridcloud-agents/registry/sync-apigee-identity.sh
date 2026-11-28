@@ -782,7 +782,7 @@ for target in app_targets:
       or not (0 <= raw_grace <= MAX_PREVIOUS_KEY_GRACE_SECONDS)
   ):
     raise RuntimeError(
-        f"Invalid apigeeApp.previousKeyGraceSeconds for agent '{agent_name}': "
+        f"Invalid apigeeApp.previousKeyGraceSeconds for {entity_kind} '{agent_name}': "
         f"{raw_grace!r} (expected integer 0..{MAX_PREVIOUS_KEY_GRACE_SECONDS})"
     )
   grace_seconds = raw_grace
@@ -804,7 +804,7 @@ for target in app_targets:
     base_desired_attrs["key_version"] = desired_key_version
 
   if st_app == 404:
-    print(f"CREATE DeveloperApp {app_name} for agent {agent_name}")
+    print(f"CREATE DeveloperApp {app_name} for {entity_kind} {agent_name}")
     _, live_app = api_req(
         "POST",
         f"{APIGEE_BASE}/developers/{urllib.parse.quote(dev_email, safe='@.')}/apps",
