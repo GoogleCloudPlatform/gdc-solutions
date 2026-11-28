@@ -314,10 +314,15 @@ quotas, and local failover), `ops-agent-dispatch-v1`, `agent-dispatch-v1`,
 proxies such as `mcp-toolbox-v1` stay undeployed until activated. The trigger
 also creates `ops-orchestrator-app` and its `cloud-eligible-agents` and
 `a2a-sovereign-callers` products, writes the orchestrator API key to Secret
-Manager, and registers `adk-ops-orchestrator` in Agent Registry. External
-northbound callers use a separate app subscribed to `northbound-agent-callers`
-so internal agent egress keys cannot invoke northbound dispatch proxies
-(returning 401).
+Manager, and registers `adk-ops-orchestrator` in Agent Registry. When any agent
+or northbound manifest is active, the trigger creates `APIProduct`
+`northbound-agent-callers` and reconciles active manifests in
+`registry/northbound/*.yaml`. For example,
+`registry/available/northbound/sample-caller.yaml` maps to
+`northbound-sample-caller-app` and writes its consumer key to Secret Manager
+(`apigee-northbound-sample-caller-api-key`). Because internal agent apps never
+subscribe to `northbound-agent-callers`, internal agent egress keys receive HTTP
+401 on northbound dispatch proxies.
 
 ### What the AI Gateway configures and where to learn more
 
@@ -374,7 +379,10 @@ enabled.
     `adk-ops-orchestrator/agent.yaml`); the ESO principal reads it and the
     pipeline only adds and destroys versions
     ([Secret Manager access control](https://docs.cloud.google.com/secret-manager/docs/access-control)).
-    You create the sovereign agent's secret later in Step 3.
+    You create the sovereign agent's secret later in Step 3. Also create
+    `apigee-northbound-sample-caller-api-key` for the sample external caller,
+    granting `secretAccessor` only to your operator identity and never to
+    `ESO_AGENTS_PRINCIPAL`.
 
 ```bash
 gcloud secrets create apigee-ops-orchestrator-api-key --replication-policy=automatic --project="${PROJECT_ID}"
@@ -384,11 +392,19 @@ for ROLE in roles/secretmanager.secretVersionAdder roles/secretmanager.secretVer
   gcloud secrets add-iam-policy-binding apigee-ops-orchestrator-api-key --member="serviceAccount:${REGISTRAR_SA}" \
     --role="${ROLE}" --project="${PROJECT_ID}"
 done
+gcloud secrets create apigee-northbound-sample-caller-api-key --replication-policy=automatic --project="${PROJECT_ID}"
+for ROLE in roles/secretmanager.secretVersionAdder roles/secretmanager.secretVersionManager; do
+  gcloud secrets add-iam-policy-binding apigee-northbound-sample-caller-api-key --member="serviceAccount:${REGISTRAR_SA}" \
+    --role="${ROLE}" --project="${PROJECT_ID}"
+done
+gcloud secrets add-iam-policy-binding apigee-northbound-sample-caller-api-key \
+  --member="user:$(gcloud config get-value account --quiet)" \
+  --role=roles/secretmanager.secretAccessor --project="${PROJECT_ID}"
 ```
 
-**Verify:**
-`gcloud secrets describe apigee-ops-orchestrator-api-key --project="${PROJECT_ID}"`
-succeeds.
+**Verify:** `gcloud secrets describe` succeeds for both
+`apigee-ops-orchestrator-api-key` and `apigee-northbound-sample-caller-api-key`
+in `${PROJECT_ID}`.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
@@ -397,7 +413,10 @@ succeeds.
   open `apigee-ops-orchestrator-api-key` and verify on the **Permissions** tab
   that `ESO_AGENTS_PRINCIPAL` holds `Secret Manager Secret Accessor` and
   `REGISTRAR_SA` holds `Secret Manager Secret Version Adder` and
-  `Secret Manager Secret Version Manager`.
+  `Secret Manager Secret Version Manager`. Open
+  `apigee-northbound-sample-caller-api-key` and verify `REGISTRAR_SA` holds the
+  two version roles and only your operator account holds
+  `Secret Manager Secret Accessor`.
 
 3.  [Workstation] Create the Cloud Build tag trigger with the twelve solution
     substitutions per
@@ -587,10 +606,11 @@ and pods mount a projected token (`audience: api.hybrid-agents.internal`,
 `expirationSeconds: 3600`) verified against the cluster JWKS and
 `expectedJwtSubject` in `agent.yaml`.
 
-- [Workstation] Activate `adk-ops-orchestrator`, render and validate the
-  `agents` bundle, commit `registry/`, `fleet-package/`, and `tests/a2a/`, push
-  `v1.1.0`, and create `FleetPackage/hybridcloud-agents`. Then bind its
-  least-privilege reconciler role to `agent-workloads` (see SRI
+- [Workstation] Activate `adk-ops-orchestrator` and the sample northbound
+  caller, render and validate the `agents` bundle, commit `registry/`,
+  `fleet-package/`, and `tests/a2a/`, push `v1.1.0`, and create
+  `FleetPackage/hybridcloud-agents`. Then bind its least-privilege reconciler
+  role to `agent-workloads` (see SRI
   [Create the platform FleetPackage and bind reconciler roles](reference-implementation.md#create-the-platform-fleetpackage-and-bind-reconciler-roles)
   for the `roleRefs` pattern) and inspect the rollout and Agent Registry.
 
@@ -600,6 +620,9 @@ sed -i 's/^RELEASE_TAG=.*/RELEASE_TAG="v1.1.0"/' "${SOLUTION_HOME}/.env"
 git -C "${REPO_DIR}" mv \
   software-only/bare-metal/hybridcloud-agents/registry/available/agents/adk-ops-orchestrator \
   software-only/bare-metal/hybridcloud-agents/registry/agents/adk-ops-orchestrator
+git -C "${REPO_DIR}" mv \
+  software-only/bare-metal/hybridcloud-agents/registry/available/northbound/sample-caller.yaml \
+  software-only/bare-metal/hybridcloud-agents/registry/northbound/sample-caller.yaml
 "${PKG_DIR}/fleet-package/render.sh" agents
 grep -rn 'YOUR_' "${PKG_DIR}/fleet-package/environments/agents/" && echo "Unrendered placeholders found; fix them before you tag."
 TAG_NAME="${RELEASE_TAG}" "${PKG_DIR}/registry/validate-manifests.sh"
@@ -711,15 +734,42 @@ Expected:
 
 ### Verify Step 1 (`v1.1.0`)
 
-1.  **Unauthenticated rejection:** [Workstation] Confirm Apigee rejects
-    unauthenticated callers to the orchestrator agent card.
+1.  **Unauthenticated rejection and northbound caller access:** [Workstation]
+    Confirm Apigee rejects unauthenticated callers to the orchestrator agent
+    card. Then fetch the sample northbound key from Secret Manager and invoke
+    the agent card and `/invoke` endpoints.
 
 ```bash
 curl -sS -o /dev/null -w '%{http_code}\n' --cacert "${SOLUTION_HOME}/hybrid-agents-root-ca.crt" \
   "https://${GATEWAY_FQDN}/agents/ops-orchestrator/.well-known/agent-card.json"
+NB_KEY="$(gcloud secrets versions access latest --secret apigee-northbound-sample-caller-api-key --project="${PROJECT_ID}")"
+curl -sS --cacert "${SOLUTION_HOME}/hybrid-agents-root-ca.crt" \
+  -H "x-api-key: ${NB_KEY}" \
+  "https://${GATEWAY_FQDN}/agents/ops-orchestrator/.well-known/agent-card.json" | jq '{name, supportedInterfaces}'
+curl -sS --cacert "${SOLUTION_HOME}/hybrid-agents-root-ca.crt" \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: ${NB_KEY}" \
+  -H "X-Data-Classification: sovereign" \
+  -d '{"prompt": "Summarize SYN-POL-001 in one short sentence.", "policy_category": "residency", "enforce_a2a_delegation": false}' \
+  "https://${GATEWAY_FQDN}/agents/ops-orchestrator/invoke" | jq '{llm_backend, model, response}'
+unset NB_KEY
 ```
 
-Expected: `401` (`steps.oauth.v2.FailedToResolveAPIKey`).
+Expected: the unauthenticated request returns `401`
+(`steps.oauth.v2.FailedToResolveAPIKey`), and both northbound calls return HTTP
+`200` without `X-Agent-KSA-Token`. Calling `/agents/ops-orchestrator/invoke`
+with an internal agent egress key returns HTTP `401`
+(`InvalidApiKeyForGivenResource`). Rotating this key uses the same
+`apigeeApp.keyVersion` and `apigeeApp.previousKeyGraceSeconds` fields in
+`registry/northbound/sample-caller.yaml`.
+
+[Cloud Console Verification] In the Google Cloud console, confirm:
+
+- **Apigee > Distribution > Apps**: `northbound-sample-caller-app` appears
+  subscribed to `northbound-agent-callers`.
+- **Security > Secret Manager**
+  (`https://console.cloud.google.com/security/secret-manager?project=${PROJECT_ID}`):
+  `apigee-northbound-sample-caller-api-key` shows an `ENABLED` version.
 
 2.  **Agent Registry MCP discovery:** [Workstation] List the MCP servers
     registered in Agent Registry.
@@ -1429,9 +1479,10 @@ down to the `13`-object idle shared Envoy baseline (semantically identical to
 `FleetPackage/hybridcloud-agents-platform` remains completely untouched on
 `v1.0.0`.
 
-- [Workstation] Deactivate both agents and `mcp-toolbox`, render and validate
-  the empty active set, push `v1.4.0`, update `FleetPackage/hybridcloud-agents`,
-  and inspect the pruned cluster and Agent Registry.
+- [Workstation] Deactivate both agents, `mcp-toolbox`, and `sample-caller`,
+  render and validate the empty active set, push `v1.4.0`, update
+  `FleetPackage/hybridcloud-agents`, and inspect the pruned cluster and Agent
+  Registry.
 
 ```bash
 RELEASE_TAG="v1.4.0"
@@ -1445,6 +1496,9 @@ git -C "${REPO_DIR}" mv \
 git -C "${REPO_DIR}" mv \
   software-only/bare-metal/hybridcloud-agents/registry/mcp-servers/mcp-toolbox.yaml \
   software-only/bare-metal/hybridcloud-agents/registry/available/mcp-servers/mcp-toolbox.yaml
+git -C "${REPO_DIR}" mv \
+  software-only/bare-metal/hybridcloud-agents/registry/northbound/sample-caller.yaml \
+  software-only/bare-metal/hybridcloud-agents/registry/available/northbound/sample-caller.yaml
 "${PKG_DIR}/fleet-package/render.sh" agents
 TAG_NAME="${RELEASE_TAG}" "${PKG_DIR}/registry/validate-manifests.sh"
 git -C "${REPO_DIR}" add software-only/bare-metal/hybridcloud-agents/registry/ software-only/bare-metal/hybridcloud-agents/fleet-package/
@@ -1467,13 +1521,13 @@ gcloud agent-registry services list --location="${REGION}" --project="${PROJECT_
 ### Verify Step 4 (`v1.4.0`)
 
 - [Workstation] Verify the `v1.4.0` pipeline summary, confirm every per-agent
-  Secret Manager version is `DESTROYED`, and confirm the SRI platform package
-  remains healthy on `v1.0.0`.
+  and northbound Secret Manager version is `DESTROYED`, and confirm the SRI
+  platform package remains healthy on `v1.0.0`.
 
 ```bash
 BUILD_ID="$(gcloud builds list --region="${REGION}" --project="${PROJECT_ID}" --filter='substitutions.TRIGGER_NAME=hybridcloud-agents-registry-sync' --limit=1 --format='value(id)')"
 gcloud builds log "${BUILD_ID}" --region="${REGION}" --project="${PROJECT_ID}" | grep -E '\{"(created|deployed)"'
-for SECRET_ID in apigee-ops-orchestrator-api-key apigee-sovereign-agent-api-key; do
+for SECRET_ID in apigee-ops-orchestrator-api-key apigee-sovereign-agent-api-key apigee-northbound-sample-caller-api-key; do
   gcloud secrets versions list "${SECRET_ID}" --project="${PROJECT_ID}" --format="table(name,state)"
 done
 gcloud container fleet packages rollouts list --fleet-package=hybridcloud-agents-platform --location="${REGION}" --project="${PROJECT_ID}" --limit=1
@@ -1489,9 +1543,11 @@ Expected:
   both managed `DeveloperApp`s (`ops-orchestrator-app`, `sovereign-agents-app`),
   deletes both KVM entries, destroys all enabled key versions
   (`"deleted":2,"secret_versions_destroyed":...`), and prunes unreferenced
-  managed `APIProduct`s. Specifically, `products_deleted` removes every managed
-  `APIProduct` with zero references and warns-and-keeps any product still
-  referenced by an app the pipeline does not manage. `Step #3`
+  managed `APIProduct`s. Step #2 also deletes `northbound-sample-caller-app`,
+  destroys `apigee-northbound-sample-caller-api-key` versions, and removes
+  `APIProduct/northbound-agent-callers`. Specifically, `products_deleted`
+  removes every managed `APIProduct` with zero references and warns-and-keeps
+  any product still referenced by an app the pipeline does not manage. `Step #3`
   (`sync-agent-registry`) deregisters `adk-ops-orchestrator`,
   `adk-sovereign-agent`, and `mcp-toolbox` (`"deleted":3`).
 - The `v1.4.0` Config Delivery build takes about `2 min 01 s` (`121 s`), and the
@@ -1504,9 +1560,10 @@ Expected:
 - `agent-workloads` contains **0 ADK agent pods**, **0 agent
   `ExternalSecret`s**, and only the 4 idle shared Envoy pods alongside the SRI
   baseline `default-deny-all` and `allow-dns-egress` `NetworkPolicy` objects.
-- Every version of `apigee-ops-orchestrator-api-key` and
-  `apigee-sovereign-agent-api-key` is `DESTROYED`, while the empty secret
-  containers stay until you delete them in [Clean up](#clean-up).
+- Every version of `apigee-ops-orchestrator-api-key`,
+  `apigee-sovereign-agent-api-key`, and
+  `apigee-northbound-sample-caller-api-key` is `DESTROYED`, while the empty
+  secret containers stay until you delete them in [Clean up](#clean-up).
   `gcloud agent-registry services list` returns `[]` / `[]` (empty for both
   agents and pipeline-managed MCP servers), leaving only the built-in API hub
   `mcp-discovery-v1`.
@@ -1964,11 +2021,14 @@ kubectl --context="${CTX_GATEWAY}" -n mcp-tools annotate externalsecret pgvector
 
 2.  In
     `${PKG_DIR}/fleet-package/src/overlays/gateway-tools-platform/mcp-toolbox.yaml`,
-    update `YOUR_PGVECTOR_HOST` (`ConfigMap/mcp-toolbox-config` `host` and
-    `Deployment/mcp-toolbox` `PG_HOST`) and `YOUR_DATA_SYSTEMS_CIDR`
-    (`NetworkPolicy/allow-mcp-toolbox` `:5432` `ipBlock.cidr`). Because this
-    edits the platform overlay, render `gateway-tools-platform`, commit, push a
-    new `vX.Y.Z` tag (`NEW_TAG`), and update
+    update `YOUR_PGVECTOR_HOST` in `ExternalSecret/pgvector-db-creds`
+    (`spec.target.template.data["tools.yaml"]` `host:`) and
+    `YOUR_DATA_SYSTEMS_CIDR` (`NetworkPolicy/allow-mcp-toolbox` `:5432`
+    `ipBlock.cidr`). Rendering stamps the
+    `mcp-toolbox.hybrid-agents.internal/config-sha256` annotation on
+    `Deployment/mcp-toolbox` so Config Sync rolls pods automatically. Because
+    this edits the platform overlay, render `gateway-tools-platform`, commit,
+    push a new `vX.Y.Z` tag (`NEW_TAG`), and update
     `FleetPackage/hybridcloud-agents-platform`:
 
 ```bash
@@ -1982,13 +2042,23 @@ gcloud container fleet packages update hybridcloud-agents-platform \
   --source="${SOLUTION_HOME}/fleetpackage-platform.yaml" --location="${REGION}" --project="${PROJECT_ID}"
 ```
 
-3.  [Workstation] Changing `PG_HOST` rolls `mcp-toolbox` automatically via
-    Config Sync (lab: 0 manual restarts). Verify the new pods run with `0`
-    restarts and an MCP Toolbox query returns `status` 200 before
-    decommissioning the old database.
+3.  [Workstation] Wait for `FleetPackage/hybridcloud-agents-platform` to reach
+    `COMPLETED`; the updated `config-sha256` annotation rolls `mcp-toolbox`
+    automatically with no manual restart. Verify `2/2` `Running` pods with `0`
+    unexpected restarts and an HTTP 200 MCP Toolbox query before decommissioning
+    the old database. Because MCP Toolbox `1.15.0` reads
+    `/etc/toolbox/config/tools.yaml` only at startup, secret-only updates
+    without a Git change (for example, a password rotation) need a manual sync
+    and restart. For a secret-only update, run the optional force-sync and
+    rollout commands in the block below.
 
 ```bash
 kubectl --context="${CTX_GATEWAY}" -n mcp-tools get pods -l app.kubernetes.io/name=mcp-toolbox
+# Only when Secret Manager credentials change without a Git release (for example, password rotation):
+kubectl --context="${CTX_GATEWAY}" -n mcp-tools annotate externalsecret pgvector-db-creds \
+  force-sync="$(date +%s)" --overwrite
+kubectl --context="${CTX_GATEWAY}" -n mcp-tools rollout restart deployment/mcp-toolbox
+kubectl --context="${CTX_GATEWAY}" -n mcp-tools rollout status deployment/mcp-toolbox --timeout=120s
 ```
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
@@ -2045,7 +2115,7 @@ afterwards.
 | Roll a key back to `v1`                                    | 34 to 42 s pipeline plus 10 to 11 s prune                                                                                                                                        | Zero restarts                                                                                                                                                                                                                                                  |
 | Remove a single agent (forward release)                    | Pipeline 47 s; rollout pruning 29 s                                                                                                                                              | App deleted, key versions destroyed, Agent Registry entry deleted; old key returns HTTP 401                                                                                                                                                                    |
 | Change, then revert, one proxy (pipeline)                  | 1 min 44 s, then 1 min 43 s                                                                                                                                                      | Content-hash diff skips unchanged proxies                                                                                                                                                                                                                      |
-| Point MCP Toolbox at another database (switchover)         | Automatic `mcp-toolbox` rollout via `PG_HOST`                                                                                                                                    | `0` manual restarts                                                                                                                                                                                                                                            |
+| Point MCP Toolbox at another database (switchover)         | Automatic `mcp-toolbox` rollout via `config-sha256`                                                                                                                              | `0` manual restarts on Git releases; MCP Toolbox `1.15.0` reads `tools.yaml` only at startup, so secret-only rotations need ESO force-sync + rollout restart                                                                                                   |
 | A2A test package self-pruning                              | 37 s                                                                                                                                                                             | Foreground deletion removes all test Jobs and ConfigMaps                                                                                                                                                                                                       |
 | Full verification suite (17 checks + Cloud Trace)          | ~2 min (`148` agent-cluster spans)                                                                                                                                               | `17/17` PASS including cross-port, forged-key, Model Armor, failover, and `0` prompt-leak hits (gateway visibility via W3C `traceparent` pass-through and Apigee Debug sessions)                                                                               |
 
@@ -2148,8 +2218,8 @@ prunes only the agents-tier objects and leaves `Namespace/agent-workloads`,
 `otel-system`, and `mcp-tools` intact for the SRI platform teardown.
 
 - [Workstation] Delete `FleetPackage/hybridcloud-agents`, the
-  `hybridcloud-agents-registry-sync` Cloud Build trigger, the per-agent key
-  secrets, and the Model Armor template. Always pass `--force` to
+  `hybridcloud-agents-registry-sync` Cloud Build trigger, the agent and
+  northbound key secrets, and the Model Armor template. Always pass `--force` to
   `gcloud container fleet packages delete`: Config Delivery rejects a bare
   delete with `FAILED_PRECONDITION` (`has nested resources`) once rollouts
   exist, while `--force` still honors `deletionPropagationPolicy: FOREGROUND`.
@@ -2158,7 +2228,7 @@ prunes only the agents-tier objects and leaves `Namespace/agent-workloads`,
 gcloud container fleet packages delete hybridcloud-agents --force \
   --location="${REGION}" --project="${PROJECT_ID}"
 gcloud builds triggers delete hybridcloud-agents-registry-sync --region="${REGION}" --project="${PROJECT_ID}"
-for SECRET_ID in apigee-ops-orchestrator-api-key apigee-sovereign-agent-api-key; do
+for SECRET_ID in apigee-ops-orchestrator-api-key apigee-sovereign-agent-api-key apigee-northbound-sample-caller-api-key; do
   gcloud secrets delete "${SECRET_ID}" --project="${PROJECT_ID}" --quiet
 done
 gcloud model-armor templates delete hybrid-agents-cloud-burst-armor \

@@ -1483,15 +1483,19 @@ hybridcloud-agents/
 │   │   │   │   └── agent.yaml
 │   │   │   └── adk-sovereign-agent/
 │   │   │       └── agent.yaml
-│   │   └── mcp-servers/
-│   │       ├── mcp-bigquery.yaml
-│   │       ├── mcp-storage.yaml
-│   │       └── mcp-toolbox.yaml
+│   │   ├── mcp-servers/
+│   │   │   ├── mcp-bigquery.yaml
+│   │   │   ├── mcp-storage.yaml
+│   │   │   └── mcp-toolbox.yaml
+│   │   └── northbound/
+│   │       └── sample-caller.yaml
 │   ├── cards/
 │   │   ├── adk-ops-orchestrator.json
 │   │   └── adk-sovereign-agent.json
 │   ├── cloudbuild-register.yaml
 │   ├── mcp-servers/
+│   │   └── .gitkeep
+│   ├── northbound/
 │   │   └── .gitkeep
 │   ├── sync-agent-registry.sh
 │   ├── sync-apigee-identity.sh
@@ -1532,6 +1536,7 @@ hybridcloud-agents/
         ├── README.md
         ├── agent_call.py
         ├── check_control_plane.py
+        ├── test_resolve_model_alias.mjs
         └── verify.sh
 ```
 
@@ -1574,18 +1579,19 @@ hybridcloud-agents/
      per-agent `NetworkPolicy` rules) and `PodMonitoring` into the
      `agent-workloads` namespace owned by the PLATFORM package, with zero
      overlapping objects between the two `RootSync`s.
-- `registry/` manages the active set of agents (`agents/<agent>/agent.yaml`) and
-  MCP servers (`mcp-servers/<server>.yaml`). The repository ships with an empty
-  active set and stages sample manifests inactive under
-  `available/agents/<agent>/` and `available/mcp-servers/<server>.yaml`.
-  Onboarding moves a manifest with `git mv registry/available/... registry/...`,
-  re-renders with `fleet-package/render.sh agents`, and tags a release; forward
-  rollback moves manifests back to `registry/available/` and tags a new release.
-  `cards/*.json` holds canonical A2A Agent Card definitions,
-  `validate-manifests.sh` runs as `Step #0` before any API mutation, and
-  `cloudbuild-register.yaml` orchestrates the three idempotent reconciliation
-  scripts (`sync-apigee-proxies.sh`, `sync-apigee-identity.sh`, and
-  `sync-agent-registry.sh`).
+- `registry/` manages the active set of agents (`agents/<agent>/agent.yaml`),
+  MCP servers (`mcp-servers/<server>.yaml`), and northbound callers
+  (`northbound/<caller>.yaml`). The repository ships with an empty active set
+  and stages sample manifests inactive under `available/agents/<agent>/`,
+  `available/mcp-servers/<server>.yaml`, and
+  `available/northbound/<caller>.yaml`. Onboarding moves a manifest with
+  `git mv registry/available/... registry/...`, re-renders with
+  `fleet-package/render.sh agents`, and tags a release; forward rollback moves
+  manifests back to `registry/available/` and tags a new release. `cards/*.json`
+  holds canonical A2A Agent Card definitions, `validate-manifests.sh` runs as
+  `Step #0` before any API mutation, and `cloudbuild-register.yaml` orchestrates
+  the three idempotent reconciliation scripts (`sync-apigee-proxies.sh`,
+  `sync-apigee-identity.sh`, and `sync-agent-registry.sh`).
 - `tests/a2a/` contains an optional, self-pruning `FleetPackage`
   (`hybridcloud-agents-a2a-tests` with `deletionPropagationPolicy: FOREGROUND`)
   that runs negative-security verification `Job` workloads for rogue caller
