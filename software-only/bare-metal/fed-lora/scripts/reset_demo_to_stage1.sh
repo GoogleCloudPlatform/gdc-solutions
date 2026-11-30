@@ -210,7 +210,7 @@ else
 
   for ctx in "${STORE1_CONTEXT}" "${STORE2_CONTEXT}"; do
     kubectl --context="${ctx}" -n fed-lora-poc exec deployment/vllm-gemma4 -- \
-      chmod a+rwx /mnt/models > /dev/null 2>&1 || true
+      chmod 2775 /mnt/models > /dev/null 2>&1 || true
   done
 
   if [[ ${PURGE_LOCAL_ADAPTERS} == "true" ]]; then
