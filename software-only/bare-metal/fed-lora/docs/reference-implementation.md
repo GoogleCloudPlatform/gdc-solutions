@@ -36,8 +36,9 @@ The guide follows a two-phase platform boundary:
   Artifact Registry, Cloud Storage, and Hugging Face access.
 - **Phase B (Fed-LoRA platform layer):** Hydrate environment placeholders, build
   runtime container images with Cloud Build, and roll out `FleetPackage`
-  workloads. Deploy the Cloud Monitoring dashboard and verify app-agnostic
-  Flower connectivity, base-model serving, dataset staging, and telemetry.
+  workloads. Stage store-local datasets out of band, deploy the Cloud Monitoring
+  dashboard, and verify app-agnostic Flower connectivity, base-model serving,
+  network isolation, RBAC, data sovereignty, and telemetry.
 
 Building Flower App Bundles (`.fab`), running warm-start or federated training
 rounds, and managing Day-2 operations live in the
@@ -45,11 +46,12 @@ rounds, and managing Day-2 operations live in the
 
 <!-- prettier-ignore -->
 > [!WARNING]
-> This reference implementation validates functional federated platform plumbing
-> and base serving. Production deployments require mTLS on Flower gRPC channels,
-> Secure Aggregation (`SecAgg+`), Kubernetes `NetworkPolicy` rules, and
-> persistent `SuperLink` state storage; see
-> [Considerations](../README.md#considerations) in the SRA.
+> This reference implementation enforces edge `NetworkPolicy` ingress isolation
+> and least-privilege Workload Identity, validating functional federated
+> plumbing and base serving. Production deployments additionally require mTLS on
+> Flower gRPC channels, Secure Aggregation (`SecAgg+`), and persistent
+> `SuperLink` state storage; see [Considerations](../README.md#considerations)
+> in the SRA.
 
 <!-- prettier-ignore -->
 > [!NOTE]
@@ -78,12 +80,12 @@ platform outcomes:
   manifests.
 - Build and push pre-baked `flwr-trainer` and `flwr-superlink` container images
   to Artifact Registry with Cloud Build.
-- Reconcile central and store workloads (`flwr-superlink`, `vllm-gemma4`,
-  `flwr-supernode`, `flwr-trainer`, `PodMonitoring`) through Config Delivery
-  `FleetPackage` resources and deploy the Cloud Monitoring dashboard.
+- Reconcile central and store workloads, edge `NetworkPolicy` isolation, and
+  `PodMonitoring` through Config Delivery `FleetPackage` resources, stage
+  store-local datasets out of band, and deploy the Cloud Monitoring dashboard.
 - Pass the app-agnostic platform exit gate across Flower Control API and online
-  `SuperNode` registration, vLLM base-model serving, store PVC data sovereignty,
-  OpenMetrics health, and Cloud Monitoring.
+  `SuperNode` registration, vLLM base-model serving, store data sovereignty,
+  network and RBAC isolation, OpenMetrics health, and Cloud Monitoring.
 
 ## Before you begin
 
@@ -125,14 +127,13 @@ table below.
 | `YOUR_STORE_2_CLUSTER`    | `STORE2_CLUSTER_NAME`           | Global Fleet membership name of Distributed Cloud software only edge cluster 2                        | `edge-store-2`               |
 | `YOUR_AGGREGATOR_CLUSTER` | `GKE_CLUSTER_NAME`              | Name and regional Fleet membership of the central GKE aggregator cluster                              | `central-fl-aggregator`      |
 | `YOUR_SUPERLINK_ILB_IP`   | `FLWR_SERVER_INTERNAL_LB_IP`    | Static RFC 1918 IP reserved on `SUBNET_NAME` for `flwr-superlink-service`                             | `10.100.0.50`                |
-| `YOUR_STORE_1_VLLM_LB_IP` | `STORE1_VLLM_LB_IP`             | Static RFC 1918 MetalLB VIP reserved on store 1 for `vllm-service` (`:8000`)                          | `10.100.0.131`               |
-| `YOUR_STORE_2_VLLM_LB_IP` | `STORE2_VLLM_LB_IP`             | Static RFC 1918 MetalLB VIP reserved on store 2 for `vllm-service` (`:8000`)                          | `10.100.0.163`               |
 | `YOUR_GCS_BUCKET`         | `GCS_BUCKET` / `GCS_BUCKET_URI` | Regional Cloud Storage bucket storing the round-0 template and federated LoRA adapters                | `retail-edge-fl-checkpoints` |
 | `YOUR_AR_REPO`            | `AR_REPO`                       | Regional Artifact Registry Docker repository in `us-central1` for `flwr-trainer` and `flwr-superlink` | `fl-containers`              |
 | `YOUR_CONNECTION`         | `CB_CONNECTION`                 | 2nd-generation Cloud Build GitHub repository connection name in `us-central1`                         | `fed-lora-github-conn`       |
 | `YOUR_REPOSITORY`         | `CB_REPOSITORY`                 | Linked repository resource name inside `YOUR_CONNECTION`                                              | `fed-lora-gitops-link`       |
 | `YOUR_PUBLISHER_SA_NAME`  | `PUBLISHER_SA_NAME`             | Service account name used by Config Delivery / Cloud Build to package bundles                         | `fl-pkg-publisher`           |
-| `YOUR_WORKLOAD_SA_NAME`   | `WORKLOAD_SA_NAME`              | Workload service account name granted scoped Cloud Storage adapter prefix access                      | `fl-storage-sa`              |
+| `YOUR_EDGE_SA_NAME`       | `EDGE_SA_NAME`                  | Edge workload service account granted read-only conditioned Cloud Storage checkpoint access           | `fl-edge-reader-sa`          |
+| `YOUR_CENTRAL_SA_NAME`    | `CENTRAL_SA_NAME`               | Central aggregator service account granted Cloud Storage object admin on `gs://YOUR_GCS_BUCKET`       | `fl-central-agg-sa`          |
 | `YOUR_HF_TOKEN`           | `HF_TOKEN`                      | Read-scoped Hugging Face access token with Gemma license accepted                                     | `hf_REDACTED_TOKEN`          |
 | `YOUR_GITHUB_ORG`         | `GITHUB_ORG`                    | GitHub organization or user owning your private GitOps repository copy                                | `example-retail-org`         |
 
@@ -168,7 +169,6 @@ STORE1_ALIAS_RANGES="10.100.0.128/28"
 STORE1_CP_VIP="10.100.0.129"
 STORE1_INGRESS_VIP="10.100.0.130"
 STORE1_LB_POOL="10.100.0.131-10.100.0.142"
-STORE1_VLLM_LB_IP="10.100.0.131"
 
 STORE2_CLUSTER_NAME="YOUR_STORE_2_CLUSTER"
 STORE2_VM_NAME="YOUR_STORE_2_NODE"
@@ -177,7 +177,6 @@ STORE2_ALIAS_RANGES="10.100.0.160/28"
 STORE2_CP_VIP="10.100.0.161"
 STORE2_INGRESS_VIP="10.100.0.162"
 STORE2_LB_POOL="10.100.0.163-10.100.0.174"
-STORE2_VLLM_LB_IP="10.100.0.163"
 
 # --- Central GKE Aggregator Cluster ---
 GKE_CLUSTER_NAME="YOUR_AGGREGATOR_CLUSTER"
@@ -195,7 +194,8 @@ GITHUB_REPO="fed-lora-gitops"
 CB_CONNECTION="YOUR_CONNECTION"
 CB_REPOSITORY="YOUR_REPOSITORY"
 PUBLISHER_SA_NAME="YOUR_PUBLISHER_SA_NAME"
-WORKLOAD_SA_NAME="YOUR_WORKLOAD_SA_NAME"
+EDGE_SA_NAME="YOUR_EDGE_SA_NAME"
+CENTRAL_SA_NAME="YOUR_CENTRAL_SA_NAME"
 PACKAGE_RELEASE="v1.0.0"
 EDGE_NAMESPACE="fed-lora-poc"
 CENTRAL_NAMESPACE="fed-lora-aggregator"
@@ -399,11 +399,12 @@ clusters:
   `${SUBNET_CIDR}` to `${FLWR_SERVER_INTERNAL_LB_IP}` on the
   [Internal passthrough Network Load Balancer](https://cloud.google.com/kubernetes-engine/docs/how-to/internal-load-balancing)
   subnet; stores require zero inbound Flower firewall rules.
-- **Endpoint source restrictions:** Restrict `flwr-superlink-service` via
-  `loadBalancerSourceRanges: ["${SUBNET_CIDR}"]` so firewall policy enforcers
-  never purge `0.0.0.0/0` rules, and restrict store `vllm-service` (`:8000`) to
-  trusted subnets because `--enable-sleep-mode` requires
-  `VLLM_SERVER_DEV_MODE=1`.
+- **Endpoint source restrictions:** `flwr-superlink-service` exposes only
+  FleetAPI (`:9092`) restricted to
+  `loadBalancerSourceRanges: ["${SUBNET_CIDR}"]`; Control API (`:9093`) is
+  `ClusterIP`-only on `flwr-server-service`. Store `vllm-service` (`:8000`) is
+  `ClusterIP`-only, guarded by `fed-lora-poc` `NetworkPolicy` rules so
+  `VLLM_SERVER_DEV_MODE=1` sleep endpoints stay cluster-internal.
 
 ```bash
 set -a; source "${SOLUTION_HOME}/.env"; set +a
@@ -509,13 +510,15 @@ place across the project and clusters:
 
 <!-- mdformat off -->
 
-| Principal                                                                                                                                                                      | Scope                                                | Role or Kubernetes RBAC                                                                                                                                                                                               | Purpose                                                                                                                 |
-| :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------- |
-| Operator identity                                                                                                                                                              | Project `${PROJECT_ID}`                              | `roles/gkehub.admin`, `roles/configdelivery.admin`, `roles/cloudbuild.builds.editor`, `roles/artifactregistry.admin`, `roles/storage.admin`, `roles/iam.serviceAccountAdmin`, `roles/monitoring.dashboardEditor`      | Manage fleet labels, `FleetPackage` resources, Cloud Build jobs, registries, Workload Identity bindings, and dashboards |
-| `${PUBLISHER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com`                                                                                                                   | Project `${PROJECT_ID}`                              | `roles/configdelivery.resourceBundlePublisher`, `roles/logging.logWriter`, `roles/artifactregistry.writer`                                                                                                            | Publish OCI resource bundles from tagged GitHub releases via Config Delivery                                            |
-| `service-${PROJECT_NUMBER}@gcp-sa-configdelivery.iam.gserviceaccount.com`                                                                                                      | Namespace `config-management-system` (all clusters)  | Kubernetes `Role` + `RoleBinding` `configdelivery-rootsync-manager` (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete` on `rootsyncs.configsync.gke.io`)                                                  | Allow Config Delivery to create, reconcile, and delete `RootSync` objects on target clusters                            |
-| `principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/${EDGE_NAMESPACE}/sa/ar-pull-refresher` | Artifact Registry `${AR_REPO}`                       | `roles/artifactregistry.reader`                                                                                                                                                                                       | Direct Fleet Workload Identity STS token exchange for `CronJob/ar-pull-refresher` with zero Cloud Storage access        |
-| `${WORKLOAD_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com`                                                                                                                    | Bucket `gs://${GCS_BUCKET}` + Workload Identity pool | `roles/storage.objectAdmin` on `gs://${GCS_BUCKET}`; `roles/iam.workloadIdentityUser` granted to `${PROJECT_ID}.svc.id.goog[${EDGE_NAMESPACE}/default]` and `${PROJECT_ID}.svc.id.goog[${CENTRAL_NAMESPACE}/default]` | Read and write global LoRA checkpoints, candidate adapters, and consensus verdicts without static keys                  |
+| Principal                                                                                                                                                                      | Scope                                                                     | Role or Kubernetes RBAC                                                                                                                                                                                          | Purpose                                                                                                                           |
+| :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------- |
+| Operator identity                                                                                                                                                              | Project `${PROJECT_ID}`                                                   | `roles/gkehub.admin`, `roles/configdelivery.admin`, `roles/cloudbuild.builds.editor`, `roles/artifactregistry.admin`, `roles/storage.admin`, `roles/iam.serviceAccountAdmin`, `roles/monitoring.dashboardEditor` | Manage fleet labels, `FleetPackage` resources, Cloud Build jobs, registries, Workload Identity bindings, and dashboards           |
+| `${PUBLISHER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com`                                                                                                                   | Project `${PROJECT_ID}`                                                   | `roles/configdelivery.resourceBundlePublisher`, `roles/logging.logWriter`, `roles/artifactregistry.writer`                                                                                                       | Publish OCI resource bundles from tagged GitHub releases via Config Delivery                                                      |
+| `service-${PROJECT_NUMBER}@gcp-sa-configdelivery.iam.gserviceaccount.com`                                                                                                      | Namespace `config-management-system` (all clusters)                       | Kubernetes `Role` + `RoleBinding` `configdelivery-rootsync-manager` (`create`, `delete`, `get`, `patch` on `rootsyncs.configsync.gke.io`)                                                                        | Allow Config Delivery to create, reconcile, and delete `RootSync` objects on target clusters                                      |
+| `ServiceAccount/connect-agent-sa` (namespace `gke-connect`)                                                                                                                    | Cluster-wide (all target clusters)                                        | Kubernetes `ClusterRole` + `ClusterRoleBinding` `fleet-packages-impersonator` (`impersonate` on `users` for `service-${PROJECT_NUMBER}@gcp-sa-configdelivery.iam.gserviceaccount.com`)                           | Allow Connect Gateway to impersonate only the project Config Delivery service agent                                               |
+| `principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/${EDGE_NAMESPACE}/sa/ar-pull-refresher` | Artifact Registry `${AR_REPO}` and namespace `${EDGE_NAMESPACE}`          | `roles/artifactregistry.reader`; namespace-scoped `Role` + `RoleBinding` `ar-pull-refresher` (`get`, `patch`, `update` on `ar-pull-secret`; `create` on `secrets`)                                               | Direct Fleet Workload Identity STS token exchange for `CronJob/ar-pull-refresher` with zero Cloud Storage or `gmp-system` access  |
+| `${EDGE_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com`                                                                                                                        | Bucket `gs://${GCS_BUCKET}` (read-only prefixes) + Workload Identity pool | Conditioned `roles/storage.objectViewer` on `checkpoints/round-*` and `checkpoints/promoted/`; `roles/iam.workloadIdentityUser` granted only to `${PROJECT_ID}.svc.id.goog[${EDGE_NAMESPACE}/fl-trainer]`        | Allow edge `flwr-trainer` pods to download Round-0 templates and server consensus verdicts with zero write access                 |
+| `${CENTRAL_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com`                                                                                                                     | Bucket `gs://${GCS_BUCKET}` + Workload Identity pool                      | `roles/storage.objectAdmin` on `gs://${GCS_BUCKET}`; `roles/iam.workloadIdentityUser` granted only to `${PROJECT_ID}.svc.id.goog[${CENTRAL_NAMESPACE}/fl-superlink]`                                             | Allow central `flwr-superlink` to publish global LoRA checkpoints, candidate adapters, and consensus verdicts without static keys |
 
 <!-- mdformat on -->
 
@@ -576,6 +579,7 @@ fed-lora/
 │   └── vllm-serving/
 │       ├── kustomization.yaml
 │       ├── namespace.yaml
+│       ├── network-policies.yaml
 │       ├── shared-model-pvc.yaml
 │       └── vllm-gemma4-deployment.yaml
 ├── config/
@@ -603,12 +607,8 @@ fed-lora/
 │   ├── central-aggregator/
 │   │   └── kustomization.yaml
 │   ├── store-1/
-│   │   ├── data/
-│   │   │   └── train.jsonl
 │   │   └── kustomization.yaml
 │   └── store-2/
-│       ├── data/
-│       │   └── train.jsonl
 │       └── kustomization.yaml
 ├── prerequisites/
 │   └── gpu-time-slicing/
@@ -616,6 +616,11 @@ fed-lora/
 │       ├── gpu-clusterpolicy-timeslicing.yaml
 │       ├── gpu-time-slicing-configmap.yaml
 │       └── kustomization.yaml
+├── samples/
+│   ├── store-1/
+│   │   └── train.jsonl
+│   └── store-2/
+│       └── train.jsonl
 └── scripts/
     ├── apply_cluster_secrets.sh
     ├── build_and_stage_fab.sh
@@ -630,6 +635,7 @@ fed-lora/
     ├── run_stage4_fedavg.sh
     ├── run_stage6_fab_showcase.sh
     ├── stage_gcs_data.sh
+    ├── stage_store_training_data.sh
     ├── verify_demo_setup.sh
     ├── verify_stage1_baseline.sh
     ├── verify_stage3_hallucination_control.sh
@@ -644,9 +650,10 @@ fed-lora/
   tests in `test_flower_hardening.py`).
 - `base/` and `overlays/` contain canonical Kustomize bases and per-cluster
   overlays for `central-aggregator`, `store-1`, and `store-2`. They include
-  sample datasets (`overlays/store-{1,2}/data/train.jsonl`), Workload Identity
-  credential rotation (`base/credentials/`), and Managed Service for Prometheus
-  monitoring (`base/monitoring/`).
+  namespace ingress `NetworkPolicy` isolation
+  (`base/vllm-serving/network-policies.yaml`), dedicated Workload Identity
+  service accounts and credential rotation (`base/credentials/`), and Managed
+  Service for Prometheus monitoring (`base/monitoring/`).
 - `config/` contains the placeholder environment template
   (`config/.env.example`), shared shell loader (`config/fed_lora_env.sh`), and
   the four-quadrant Cloud Monitoring dashboard definition
@@ -655,31 +662,37 @@ fed-lora/
   `cloudbuild-images.yaml` to build pre-baked images into your regional Artifact
   Registry repository.
 - `fleet-package/` contains the two Config Delivery specifications
-  (`fleetpackage-central.yaml` and `fleetpackage-edge.yaml`), namespace-scoped
-  `RootSync` RBAC (`configdelivery-rbac.yaml`), the deterministic renderer
-  (`render.sh`), and rendered variant bundles under `environments/`.
+  (`fleetpackage-central.yaml` and `fleetpackage-edge.yaml`), least-privilege
+  Config Delivery RBAC (`configdelivery-rbac.yaml`, including Connect Gateway
+  impersonation and namespace-scoped `RootSync` permissions), the deterministic
+  renderer (`render.sh`), and rendered variant bundles under `environments/`.
 - [`prerequisites/gpu-time-slicing/`](../prerequisites/gpu-time-slicing/README.md)
   contains the one-time Phase A NVIDIA GPU time-slicing manifests
   (`replicas: 2`) kept outside `FleetPackage` overlays so GitOps rollouts never
   prune cluster-wide GPU policies.
+- `samples/` contains synthetic per-store sample datasets
+  (`samples/store-{1,2}/train.jsonl`) kept outside `overlays/` and
+  `FleetPackage` bundles and staged out of band onto store PVCs via
+  `scripts/stage_store_training_data.sh`.
 - `scripts/` contains operational helpers (`render_fleet_manifests.sh`,
-  `apply_cluster_secrets.sh`, `stage_gcs_data.sh`, `build_and_stage_fab.sh`,
-  `deploy_demo_dashboard.sh`, `verify_demo_setup.sh`) and optional staged
-  demonstration runners (`demo_runner.sh`, `run_full_5stage_demo.sh`,
-  `run_stage2_local_sft.sh`, `run_stage4_fedavg.sh`,
-  `run_multiround_fl_demo.sh`, `reset_demo_to_stage1.sh`).
+  `apply_cluster_secrets.sh`, `stage_store_training_data.sh`,
+  `stage_gcs_data.sh`, `build_and_stage_fab.sh`, `deploy_demo_dashboard.sh`,
+  `verify_demo_setup.sh`) and optional staged demonstration runners
+  (`demo_runner.sh`, `run_full_5stage_demo.sh`, `run_stage2_local_sft.sh`,
+  `run_stage4_fedavg.sh`, `run_multiround_fl_demo.sh`,
+  `reset_demo_to_stage1.sh`).
 
 ### Configuration placeholders and Flower run-config
 
-Before running `fleet-package/render.sh`, substitute the fifteen repository
+Before running `fleet-package/render.sh`, substitute the fourteen repository
 placeholders in your private GitOps repository copy. See the full mapping table
 in
 [Set up workstation tools and reference configuration](#set-up-workstation-tools-and-reference-configuration):
 `YOUR_PROJECT_ID`, `YOUR_PROJECT_NUMBER`, `YOUR_CONNECTION`, `YOUR_REPOSITORY`,
-`YOUR_PUBLISHER_SA_NAME`, `YOUR_WORKLOAD_SA_NAME`, `YOUR_GCS_BUCKET`,
-`YOUR_AR_REPO`, `YOUR_STORE_1_CLUSTER`, `YOUR_STORE_2_CLUSTER`,
-`YOUR_AGGREGATOR_CLUSTER`, `YOUR_STORE_CIDR`, `YOUR_SUPERLINK_ILB_IP`,
-`YOUR_STORE_1_VLLM_LB_IP`, and `YOUR_STORE_2_VLLM_LB_IP`.
+`YOUR_PUBLISHER_SA_NAME`, `YOUR_EDGE_SA_NAME`, `YOUR_CENTRAL_SA_NAME`,
+`YOUR_GCS_BUCKET`, `YOUR_AR_REPO`, `YOUR_STORE_1_CLUSTER`,
+`YOUR_STORE_2_CLUSTER`, `YOUR_AGGREGATOR_CLUSTER`, `YOUR_STORE_CIDR`, and
+`YOUR_SUPERLINK_ILB_IP`.
 
 `apps/fed-lora/pyproject.toml` defaults to
 `gcs-bucket = "gs://YOUR_GCS_BUCKET"`. Override that value in your private copy
@@ -707,8 +720,9 @@ Clone `software-only/bare-metal/fed-lora` from
 `GoogleCloudPlatform/gdc-solutions` into your private GitOps repository copy
 (preserving the `software-only/bare-metal/fed-lora/` layout). If your private
 repository already has commit history, clone it instead of running `git init`.
-Strip upstream Git history, then substitute all fifteen `YOUR_*` placeholders
-and release tags across `base/`, `overlays/`, `fleet-package/`, `docker/`,
+Reference datasets under `samples/` remain outside GitOps overlays. Strip
+upstream Git history, then substitute all fourteen `YOUR_*` placeholders and
+release tags across `base/`, `overlays/`, `fleet-package/`, `docker/`,
 `config/monitoring/`, `config/fed_lora_env.sh`, `apps/`, and `scripts/`:
 
 ```bash
@@ -739,7 +753,8 @@ while IFS= read -r file; do
     -e "s|YOUR_CONNECTION|${CB_CONNECTION}|g" \
     -e "s|YOUR_REPOSITORY|${CB_REPOSITORY}|g" \
     -e "s|YOUR_PUBLISHER_SA_NAME|${PUBLISHER_SA_NAME}|g" \
-    -e "s|YOUR_WORKLOAD_SA_NAME|${WORKLOAD_SA_NAME}|g" \
+    -e "s|YOUR_EDGE_SA_NAME|${EDGE_SA_NAME}|g" \
+    -e "s|YOUR_CENTRAL_SA_NAME|${CENTRAL_SA_NAME}|g" \
     -e "s|YOUR_GCS_BUCKET|${GCS_BUCKET}|g" \
     -e "s|YOUR_AR_REPO|${AR_REPO}|g" \
     -e "s|YOUR_STORE_1_CLUSTER|${STORE1_CLUSTER_NAME}|g" \
@@ -747,8 +762,6 @@ while IFS= read -r file; do
     -e "s|YOUR_AGGREGATOR_CLUSTER|${GKE_CLUSTER_NAME}|g" \
     -e "s|YOUR_STORE_CIDR|${SUBNET_CIDR}|g" \
     -e "s|YOUR_SUPERLINK_ILB_IP|${FLWR_SERVER_INTERNAL_LB_IP}|g" \
-    -e "s|YOUR_STORE_1_VLLM_LB_IP|${STORE1_VLLM_LB_IP}|g" \
-    -e "s|YOUR_STORE_2_VLLM_LB_IP|${STORE2_VLLM_LB_IP}|g" \
     -e "s|tag: v1.0.0|tag: ${PACKAGE_RELEASE}|g" \
     -e "s|:v2.1.6|:${IMAGE_TAG}|g" \
     -e "s|_IMAGE_TAG: v2.1.6|_IMAGE_TAG: ${IMAGE_TAG}|g" \
@@ -756,12 +769,11 @@ while IFS= read -r file; do
 done < <(find base overlays fleet-package docker config/monitoring config/fed_lora_env.sh apps scripts -type f \( -name "*.yaml" -o -name "*.json" -o -name "*.py" -o -name "*.toml" -o -name "*.sh" \))
 ```
 
-Verify `flwr-superlink-service` in
-`base/flwr-server/gke-flwr-superlink-ilb-service.yaml` restricts ingress via
-`loadBalancerSourceRanges` (populated from `YOUR_STORE_CIDR`). The `sed` pass
-above automatically substitutes `loadBalancerIP`, `SUPERLINK_ADDRESS`, and
-per-store `vllm-service` `loadBalancerIP` placeholders across `base/` and
-`overlays/`:
+Verify `base/flwr-server/gke-flwr-superlink-ilb-service.yaml` exposes only
+FleetAPI (`:9092`) on `flwr-superlink-service` restricted to `YOUR_STORE_CIDR`.
+Control API (`:9093`) stays `ClusterIP`-only on `flwr-server-service` for
+operator `kubectl port-forward` access, and store `vllm-service` (`:8000`) is
+`ClusterIP`-only behind `NetworkPolicy` rules:
 
 ```yaml
 apiVersion: v1
@@ -777,6 +789,21 @@ spec:
   loadBalancerIP: YOUR_SUPERLINK_ILB_IP
   loadBalancerSourceRanges:
     - YOUR_STORE_CIDR
+  selector:
+    app: flwr-superlink
+  ports:
+    - name: fleet-api
+      protocol: TCP
+      port: 9092
+      targetPort: 9092
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flwr-server-service
+  namespace: fed-lora-aggregator
+spec:
+  type: ClusterIP
   selector:
     app: flwr-superlink
   ports:
@@ -878,8 +905,8 @@ gcloud artifacts docker images list \
   --include-tags --format="table(package,tags)"
 ```
 
-The Cloud Build image build takes about 10 minutes (lab-observed example:
-`10m 10s`). Confirm `gcloud artifacts docker images list` prints both
+The Cloud Build image build takes about 9–10 minutes (lab-observed example: ~9
+minutes, `533 s`). Confirm `gcloud artifacts docker images list` prints both
 `flwr-trainer` and `flwr-superlink` tagged with `${IMAGE_TAG}`.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
@@ -899,17 +926,19 @@ The Cloud Build image build takes about 10 minutes (lab-observed example:
 
 ### Bind IAM policies, grant Config Delivery RBAC, and bootstrap store secrets
 
-Create the service accounts and Workload Identity bindings, then grant Config
-Delivery RBAC for `RootSync` resources on all three clusters. Seed the
-out-of-Git Kubernetes secrets (`hf-token-secret` and initial `ar-pull-secret`)
-on both stores:
+Create the three service accounts and split Workload Identity bindings, then
+grant Config Delivery RBAC for Connect Gateway impersonation and `RootSync`
+management on all three clusters. Pass the edge bucket IAM condition via
+`--condition-from-file` so commas in descriptions never break `gcloud` flag
+parsing, and seed out-of-Git store secrets (`hf-token-secret`, initial
+`ar-pull-secret`):
 
 ```bash
 set -a; source "${SOLUTION_HOME}/.env"; set +a
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 export PROJECT_NUMBER
 
-for sa in "${WORKLOAD_SA_NAME}" "${PUBLISHER_SA_NAME}"; do
+for sa in "${EDGE_SA_NAME}" "${CENTRAL_SA_NAME}" "${PUBLISHER_SA_NAME}"; do
   gcloud iam service-accounts describe "${sa}@${PROJECT_ID}.iam.gserviceaccount.com" \
     --project="${PROJECT_ID}" >/dev/null 2>&1 || \
     gcloud iam service-accounts create "${sa}" --project="${PROJECT_ID}"
@@ -922,16 +951,33 @@ for role in roles/configdelivery.resourceBundlePublisher roles/logging.logWriter
 done
 
 gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
-  --member="serviceAccount:${WORKLOAD_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
-  --role="roles/storage.objectAdmin" >/dev/null
+  --member="serviceAccount:${CENTRAL_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role="roles/storage.objectAdmin" \
+  --condition=None >/dev/null
 
-for ns in "${EDGE_NAMESPACE}" "${CENTRAL_NAMESPACE}"; do
-  gcloud iam service-accounts add-iam-policy-binding \
-    "${WORKLOAD_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
-    --project="${PROJECT_ID}" \
-    --role="roles/iam.workloadIdentityUser" \
-    --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${ns}/default]" >/dev/null
-done
+gcloud iam service-accounts add-iam-policy-binding \
+  "${CENTRAL_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --project="${PROJECT_ID}" \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${CENTRAL_NAMESPACE}/fl-superlink]" >/dev/null
+
+cat <<EOF > "${SOLUTION_HOME}/edge-gcs-condition.json"
+{
+  "expression": "resource.name.startsWith(\"projects/_/buckets/${GCS_BUCKET}/objects/checkpoints/round-\") || resource.name.startsWith(\"projects/_/buckets/${GCS_BUCKET}/objects/checkpoints/promoted/\")",
+  "title": "fed-lora-edge-readonly-checkpoints",
+  "description": "Read-only access to round templates, consensus verdicts, and promoted adapters"
+}
+EOF
+gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
+  --member="serviceAccount:${EDGE_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role="roles/storage.objectViewer" \
+  --condition-from-file="${SOLUTION_HOME}/edge-gcs-condition.json" >/dev/null
+
+gcloud iam service-accounts add-iam-policy-binding \
+  "${EDGE_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --project="${PROJECT_ID}" \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${EDGE_NAMESPACE}/fl-trainer]" >/dev/null
 
 gcloud artifacts repositories add-iam-policy-binding "${AR_REPO}" \
   --project="${PROJECT_ID}" \
@@ -964,16 +1010,24 @@ done
 <!-- prettier-ignore -->
 > [!NOTE]
 > After the edge `FleetPackage` reconciles, `CronJob/ar-pull-refresher`
-> refreshes `Secret/ar-pull-secret` in both `${EDGE_NAMESPACE}` and `gmp-system`
-> every 30 minutes via Fleet Workload Identity STS token exchange
-> (`docker.io/library/python:3.12-slim`).
+> refreshes `Secret/ar-pull-secret` strictly inside `${EDGE_NAMESPACE}` every 30
+> minutes via Fleet Workload Identity STS token exchange
+> (`docker.io/library/python:3.12-slim`). It uses a namespace-scoped `Role` with
+> no `ClusterRole` or `gmp-system` access. The edge object-prefix condition
+> permits direct object reads (`round-*`, `promoted/*`) while denying bucket
+> listings (`403`) and all writes (`403`).
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
 - On the
   [IAM & Admin > Service Accounts](https://console.cloud.google.com/iam-admin/serviceaccounts)
-  page, both `${WORKLOAD_SA_NAME}` and `${PUBLISHER_SA_NAME}` appear in
-  `${PROJECT_ID}`.
+  page, `${EDGE_SA_NAME}`, `${CENTRAL_SA_NAME}`, and `${PUBLISHER_SA_NAME}`
+  appear in `${PROJECT_ID}`.
+- On the
+  [Cloud Storage > Buckets](https://console.cloud.google.com/storage/browser)
+  page, check `${GCS_BUCKET}` **Permissions**: `${EDGE_SA_NAME}` holds
+  conditioned `Storage Object Viewer` and `${CENTRAL_SA_NAME}` holds
+  `Storage Object Admin`.
 
 ### Label fleet memberships and create the FleetPackages
 
@@ -1063,13 +1117,15 @@ gcloud container fleet packages create fed-lora-edge-package \
 ### Verify FleetPackage rollout and pod readiness
 
 Poll `FleetPackage` rollouts and `RootSync` objects directly on each cluster.
-Verify central `SuperLink` (ports 9092, 9093, and 9100), store workloads
-(`vllm-gemma4` port 8000, `flwr-supernode` port 9094, `flwr-trainer` port 9100),
-`shared-model-pvc`, and all four `PodMonitoring` resources (including DCGM port
-9400). Because `Deployment/vllm-gemma4` defines no startup or readiness probe,
-Kubernetes marks the pod `1/1 Ready` about 160 seconds before `:8000` serves
-traffic. Poll `GET /v1/models` on `:8000` until HTTP `200` instead of trusting
-`rollout status` alone.
+Verify central `SuperLink` (`flwr-superlink-service` `:9092` ILB,
+`flwr-server-service` `:9093` `ClusterIP`, `:9100`, `fl-superlink`) and store
+workloads (`vllm-gemma4` `:8000` `ClusterIP`, `flwr-supernode` `:9094`,
+`flwr-trainer` `:9100` on `fl-trainer`). Also verify `shared-model-pvc`, all
+four `fed-lora-poc` `NetworkPolicy` rules, and all four `PodMonitoring`
+resources (including DCGM port 9400). Because `Deployment/vllm-gemma4` defines
+no startup or readiness probe, Kubernetes marks the pod `1/1 Ready` about 160
+seconds before `:8000` serves traffic. Poll `GET /v1/models` on `:8000` until
+HTTP `200` instead of trusting `rollout status` alone.
 
 <!-- prettier-ignore -->
 > [!NOTE]
@@ -1096,13 +1152,28 @@ done
 kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
   rollout status deployment/flwr-superlink --timeout=180s
 kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
-  get svc flwr-superlink-service -o wide
+  get sa fl-superlink -o name
+kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
+  get svc flwr-superlink-service flwr-server-service -o wide
+ilb_ports="$(kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
+  get svc flwr-superlink-service -o jsonpath='{.spec.ports[*].port}')"
+echo "central-ctx: flwr-superlink-service ports=${ilb_ports}"
+test "${ilb_ports}" = "9092"
 kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
   get podmonitoring flwr-superlink-monitoring
 
 for ctx in store-1-ctx store-2-ctx; do
   kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" \
     get pvc shared-model-pvc
+  kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" \
+    get sa fl-trainer -o name
+  vllm_svc_type="$(kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" \
+    get svc vllm-service -o jsonpath='{.spec.type}')"
+  echo "${ctx}: vllm-service type=${vllm_svc_type}"
+  test "${vllm_svc_type}" = "ClusterIP"
+  kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" \
+    get networkpolicy default-deny-ingress allow-vllm-ingress \
+    allow-supernode-ingress allow-trainer-metrics-ingress
   for deploy in vllm-gemma4 flwr-supernode flwr-trainer; do
     kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" \
       rollout status "deployment/${deploy}" --timeout=600s
@@ -1125,15 +1196,22 @@ done
 
 Confirm both `FleetPackage` rollouts reach `COMPLETED` and every `RootSync`
 reports `LAST_SYNCED` with empty `RENDER_ERRS` and `SYNC_ERRS`. Verify
-`flwr-superlink-service` binds `${FLWR_SERVER_INTERNAL_LB_IP}` on `9092/TCP` and
-`9093/TCP`, `shared-model-pvc` is `Bound`, all deployments report `1/1`, and
-`:8000/v1/models` returns HTTP `200` on every store.
+`flwr-superlink-service` binds `${FLWR_SERVER_INTERNAL_LB_IP}` on `9092/TCP`
+only, `flwr-server-service` (`ClusterIP`) exposes `9093/TCP`, and `vllm-service`
+is `ClusterIP` behind all four `NetworkPolicy` objects. Confirm `fl-superlink`
+and `fl-trainer` service accounts exist, `shared-model-pvc` is `Bound`, all
+deployments report `1/1`, and `:8000/v1/models` returns HTTP `200` on every
+store.
 
-In lab validation of a central `cloudBuildRepository` `FleetPackage` using
-`path: software-only/bare-metal/fed-lora/fleet-package/environments`,
-auto-triggered Cloud Build OCI hydration took `129 s` (`140 s` from creation).
-Config Delivery rollout then completed in `30 s` and `RootSync` converged in
-`21 s` (`0` `flwr-superlink` restarts on in-place adoption).
+In lab validation across both central and edge `cloudBuildRepository`
+`FleetPackage` releases, rollout convergence across all three `RootSync` targets
+took about `188 s` with zero `vllm-gemma4` restarts.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> Store applications needing external inference should front `vllm-service` with
+> a dedicated proxy allowlisting only `/v1/chat/completions` and `/v1/models`,
+> keeping `VLLM_SERVER_DEV_MODE=1` sleep endpoints cluster-internal.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
@@ -1146,6 +1224,30 @@ Config Delivery rollout then completed in `30 s` and `RootSync` converged in
   page, `flwr-superlink` in `${CENTRAL_NAMESPACE}` plus `vllm-gemma4`,
   `flwr-supernode`, and `flwr-trainer` in `${EDGE_NAMESPACE}` all show `OK`
   (`1/1`).
+
+### Stage store-local training datasets out of band
+
+Raw store training data never enters Git, Config Delivery OCI bundles,
+Kubernetes `ConfigMap` objects, or Cloud Storage. In the repository layout,
+`overlays/` and `fleet-package/environments/` hold infrastructure manifests
+only, while reference sample files live separately under
+`samples/store-{1,2}/train.jsonl`. Stage each store's local JSONL dataset
+directly onto `shared-model-pvc`
+(`/mnt/models/edge-data/store-<ID>/train.jsonl`) out of band using
+`scripts/stage_store_training_data.sh`. Pass `--store1-file` and `--store2-file`
+for production datasets; omitting them stages `samples/store-{1,2}/train.jsonl`:
+
+```bash
+set -a; source "${SOLUTION_HOME}/.env"; set +a
+
+STORE1_CONTEXT="store-1-ctx" \
+STORE2_CONTEXT="store-2-ctx" \
+  "${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/scripts/stage_store_training_data.sh"
+```
+
+Confirm the script prints `[PASS]` with matching SHA-256 checksums for both
+`store-1-ctx` and `store-2-ctx`. Repeat this out-of-band command whenever
+store-local datasets refresh without modifying GitOps manifests.
 
 ### Deploy the Cloud Monitoring dashboard
 
@@ -1175,18 +1277,19 @@ console URL.
 
 ## Verification
 
-Run the three independent platform checks below to confirm the deployed
+Run the four independent platform checks below to confirm the deployed
 infrastructure is healthy before installing any Flower application. Building
 `.fab` bundles, running local warm-start and Round-0 seeding, and executing
 federated rounds live in the [Solution User Guide (SUG)](user-guide.md).
 
 ### Verify Flower Control API and SuperNode registration
 
-Configure the workstation Flower connection profile (`~/.flwr/config.toml`) and
-open a port-forward to `flwr-superlink-service:9093`. From any directory without
-an app bundle, confirm `flwr-supernode` pods are `1/1 Ready` (`:9094`) and the
-federation is active on `:9093`. Confirm every store `SuperNode` reports
-`online` over `:9092` and the run table is empty:
+Wait until one non-terminating `flwr-superlink` pod is `Running`, configure
+`~/.flwr/config.toml`, and port-forward `ClusterIP` Service
+`flwr-server-service:9093`. From any directory without an app bundle, confirm
+`flwr-supernode` pods are `1/1 Ready` (`:9094`) and the federation is active on
+`:9093`. Confirm every store `SuperNode` reports `online` over `:9092` and the
+run table is empty:
 
 ```bash
 set -a; source "${SOLUTION_HOME}/.env"; set +a
@@ -1197,8 +1300,21 @@ for ctx in store-1-ctx store-2-ctx; do
     -o custom-columns="POD:.metadata.name,READY:.status.containerStatuses[0].ready,RESTARTS:.status.containerStatuses[0].restartCount"
 done
 
+for attempt in {1..18}; do
+  active_sl="$(kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" get pods \
+    -l app=flwr-superlink -o json \
+    | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running")] | length')"
+  total_sl="$(kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" get pods \
+    -l app=flwr-superlink -o json | jq -r '.items | length')"
+  if [[ "${active_sl}" == "1" && "${total_sl}" == "1" ]]; then
+    break
+  fi
+  test "${attempt}" -lt 18
+  sleep 5
+done
+
 kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
-  port-forward svc/flwr-superlink-service 19093:9093 \
+  port-forward svc/flwr-server-service 19093:9093 \
   >"${SOLUTION_HOME}/superlink-pf.log" 2>&1 &
 echo $! > "${SOLUTION_HOME}/superlink-pf.pid"
 sleep 3
@@ -1224,6 +1340,12 @@ Confirm both `flwr-supernode` pods show `READY=true`, `flwr federation list`
 returns an active federation over `127.0.0.1:19093`, `flwr supernode list` lists
 every store `SuperNode` as `online`, and `flwr ls` returns an empty run table.
 
+<!-- prettier-ignore -->
+> [!NOTE]
+> After any `flwr-superlink` restart, wait for one non-terminating
+> `flwr-superlink` pod and two `online` `SuperNode` workers before opening
+> `:19093` or submitting runs.
+
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
 - On the
@@ -1236,22 +1358,25 @@ every store `SuperNode` as `online`, and `flwr ls` returns an empty run table.
 
 ### Verify base-model serving and store data sovereignty
 
-Confirm each store's `vllm-gemma4` server (`:8000`) lists only base model
-`google/gemma-4-E2B-it` and answers a base chat completion. Verify each store's
-PVC dataset (`/mnt/models/edge-data/store-N/train.jsonl`) matches
-`overlays/store-N/data/train.jsonl` SHA-256 while `gs://${GCS_BUCKET}` contains
-zero `.jsonl` files:
+Confirm each store's `vllm-gemma4` server (`:8000`, `ClusterIP`) lists only base
+model `google/gemma-4-E2B-it` and answers a base chat completion from
+`flwr-trainer`. Verify each store's PVC dataset
+(`/mnt/models/edge-data/store-N/train.jsonl`) matches
+`samples/store-N/train.jsonl` SHA-256, rendered GitOps manifests contain zero
+`train.jsonl` entries, `ConfigMap/store-training-data` is absent, and
+`gs://${GCS_BUCKET}` has zero `.jsonl` files:
 
 ```bash
 set -a; source "${SOLUTION_HOME}/.env"; set +a
 
 for idx in 1 2; do
   ctx="store-${idx}-ctx"
-  repo_sha="$(sha256sum "${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/overlays/store-${idx}/data/train.jsonl" | awk '{print $1}')"
+  repo_sha="$(sha256sum "${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/samples/store-${idx}/train.jsonl" | awk '{print $1}')"
   pvc_sha="$(kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" exec deploy/flwr-trainer -- \
     sha256sum "/mnt/models/edge-data/store-${idx}/train.jsonl" | awk '{print $1}')"
   echo "${ctx} train.jsonl sha256=${pvc_sha}"
   test "${pvc_sha}" = "${repo_sha}"
+  ! kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" get configmap store-training-data >/dev/null 2>&1
 
   models_json="$(kubectl --context="${ctx}" -n "${EDGE_NAMESPACE}" exec deploy/flwr-trainer -- \
     curl -sf "http://vllm-service.${EDGE_NAMESPACE}.svc.cluster.local:8000/v1/models")"
@@ -1266,12 +1391,88 @@ for idx in 1 2; do
   echo "${ctx} base completion: ${reply}"
 done
 
-! gcloud storage ls "gs://${GCS_BUCKET}/**/*.jsonl" --project="${PROJECT_ID}" 2>/dev/null
+! grep -q "train.jsonl" "${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/fleet-package/environments/"*/manifests.yaml
+
+gcloud storage buckets describe "gs://${GCS_BUCKET}" --project="${PROJECT_ID}" >/dev/null
+jsonl_count="$(gcloud storage ls --recursive "gs://${GCS_BUCKET}/**" --project="${PROJECT_ID}" 2>/dev/null | grep -c '\.jsonl$' || true)"
+echo "gcs_jsonl_count=${jsonl_count}"
+test "${jsonl_count}" -eq 0
 ```
 
 Confirm each store prints a matching SHA-256 hash, lists only
-`google/gemma-4-E2B-it`, returns a non-empty base completion, and finds zero
-`.jsonl` files in `gs://${GCS_BUCKET}`.
+`google/gemma-4-E2B-it`, and returns a non-empty base completion. Confirm
+rendered GitOps manifests contain zero `train.jsonl` entries,
+`ConfigMap/store-training-data` is absent, and `gcs_jsonl_count=0` in
+`gs://${GCS_BUCKET}`.
+
+### Verify edge network isolation and least-privilege RBAC
+
+Confirm `NetworkPolicy` blocks an ephemeral `default`-namespace pod from
+reaching `vllm-service:8000/is_sleeping`, and verify the SuperLink ILB accepts
+`:9092` while refusing `:9093`. Connect Gateway rejects
+`kubectl auth can-i --as=...` with HTTP `400 BadRequest`, so verify Config
+Delivery and `ar-pull-refresher` RBAC using stateless `SubjectAccessReview`
+requests:
+
+```bash
+set -a; source "${SOLUTION_HOME}/.env"; set +a
+PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+export PROJECT_NUMBER
+
+kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" exec deploy/flwr-trainer -c flwr-trainer -- \
+  python3 -c "import socket; s=socket.create_connection(('${FLWR_SERVER_INTERNAL_LB_IP}', 9092), timeout=3); s.close(); print('ILB_9092_OPEN')"
+! kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" exec deploy/flwr-trainer -c flwr-trainer -- \
+  python3 -c "import socket; s=socket.create_connection(('${FLWR_SERVER_INTERNAL_LB_IP}', 9093), timeout=3); s.close()" 2>/dev/null
+
+probe_out="$(kubectl --context=store-1-ctx -n default run netpol-probe \
+  --restart=Never --attach=true \
+  --image=docker.io/library/python:3.12-slim --image-pull-policy=IfNotPresent \
+  -- python3 -c "import urllib.request
+try:
+  urllib.request.urlopen('http://vllm-service.${EDGE_NAMESPACE}.svc.cluster.local:8000/is_sleeping', timeout=5)
+  print('UNEXPECTED_ALLOW')
+except Exception as e:
+  print('BLOCKED_AS_EXPECTED', type(e).__name__)" 2>&1 || true)"
+kubectl --context=store-1-ctx -n default delete pod netpol-probe --ignore-not-found >/dev/null 2>&1 || true
+echo "store-1-ctx netpol-probe: ${probe_out}"
+echo "${probe_out}" | grep -q "BLOCKED_AS_EXPECTED"
+
+CD_SA="service-${PROJECT_NUMBER}@gcp-sa-configdelivery.iam.gserviceaccount.com"
+for ctx in store-1-ctx store-2-ctx; do
+  ! kubectl --context="${ctx}" get clusterrole ar-pull-refresher-gmp >/dev/null 2>&1
+
+  cd_patch="$(jq -nc --arg u "${CD_SA}" \
+    '{apiVersion:"authorization.k8s.io/v1",kind:"SubjectAccessReview",spec:{user:$u,groups:["system:authenticated"],resourceAttributes:{namespace:"config-management-system",verb:"patch",group:"configsync.gke.io",resource:"rootsyncs"}}}' \
+    | kubectl --context="${ctx}" create --raw /apis/authorization.k8s.io/v1/subjectaccessreviews -f - \
+    | jq -r '.status.allowed')"
+  test "${cd_patch}" = "true"
+
+  cd_imp="$(jq -nc --arg n "${CD_SA}" \
+    '{apiVersion:"authorization.k8s.io/v1",kind:"SubjectAccessReview",spec:{user:"system:serviceaccount:gke-connect:connect-agent-sa",groups:["system:serviceaccounts:gke-connect","system:authenticated"],resourceAttributes:{verb:"impersonate",resource:"users",name:$n}}}' \
+    | kubectl --context="${ctx}" create --raw /apis/authorization.k8s.io/v1/subjectaccessreviews -f - \
+    | jq -r '.status.allowed')"
+  test "${cd_imp}" = "true"
+
+  ar_allow="$(jq -nc --arg ns "${EDGE_NAMESPACE}" \
+    '{apiVersion:"authorization.k8s.io/v1",kind:"SubjectAccessReview",spec:{user:("system:serviceaccount:"+$ns+":ar-pull-refresher"),groups:[("system:serviceaccounts:"+$ns),"system:authenticated"],resourceAttributes:{namespace:$ns,verb:"patch",resource:"secrets",name:"ar-pull-secret"}}}' \
+    | kubectl --context="${ctx}" create --raw /apis/authorization.k8s.io/v1/subjectaccessreviews -f - \
+    | jq -r '.status.allowed')"
+  test "${ar_allow}" = "true"
+
+  ar_deny="$(jq -nc --arg ns "${EDGE_NAMESPACE}" \
+    '{apiVersion:"authorization.k8s.io/v1",kind:"SubjectAccessReview",spec:{user:("system:serviceaccount:"+$ns+":ar-pull-refresher"),groups:[("system:serviceaccounts:"+$ns),"system:authenticated"],resourceAttributes:{namespace:"gmp-system",verb:"patch",resource:"serviceaccounts",name:"collector"}}}' \
+    | kubectl --context="${ctx}" create --raw /apis/authorization.k8s.io/v1/subjectaccessreviews -f - \
+    | jq -r '.status.allowed')"
+  test "${ar_deny}" = "false"
+
+  echo "${ctx}: SAR cd_patch=${cd_patch} cd_imp=${cd_imp} ar_allow=${ar_allow} ar_deny=${ar_deny}"
+done
+```
+
+Confirm `ILB_9092_OPEN` prints while `:9093` is unreachable, the
+`default`-namespace probe prints `BLOCKED_AS_EXPECTED`,
+`ClusterRole/ar-pull-refresher-gmp` is absent, and every `SubjectAccessReview`
+reports `cd_patch=true`, `cd_imp=true`, `ar_allow=true`, and `ar_deny=false`.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
@@ -1344,12 +1545,13 @@ and Day-2 operations, see the [Solution User Guide (SUG)](user-guide.md).
 
 <!-- mdformat off -->
 
-| Symptom                                                                                 | Cause                                                                    | Resolution                                                                                                                                                                           |
-| :-------------------------------------------------------------------------------------- | :----------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `FleetPackage` rollout fails with `KNV2010` (`Kustomization` not hydrated)              | Raw `kustomization.yaml` was placed inside `fleet-package/environments/` | Keep overlays under `overlays/` only and hydrate flat `manifests.yaml` files via `./scripts/render_fleet_manifests.sh`                                                               |
-| `FleetPackage` rollout stalls with `403 Forbidden` on `rootsyncs.configsync.gke.io`     | Config Delivery service agent lacks RBAC in `config-management-system`   | Apply `${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/fleet-package/configdelivery-rbac.yaml` on the affected cluster context                                                        |
-| `gcloud container fleet memberships update` returns `NOT_FOUND` during initial labeling | Membership location flag (`--location`) mismatches cluster platform type | Use `--location=global` for Distributed Cloud software only store memberships and `--location="${REGION}"` for the GKE aggregator membership                                         |
-| `FleetPackage` release creation fails with `PERMISSION_DENIED` publishing OCI bundle    | `${PUBLISHER_SA_NAME}` lacks Config Delivery publisher IAM role          | Grant `roles/configdelivery.resourceBundlePublisher`, `roles/artifactregistry.writer`, and `roles/logging.logWriter` to `${PUBLISHER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com` |
+| Symptom                                                                                                              | Cause                                                                    | Resolution                                                                                                                                                                             |
+| :------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FleetPackage` rollout fails with `KNV2010` (`Kustomization` not hydrated)                                           | Raw `kustomization.yaml` was placed inside `fleet-package/environments/` | Keep overlays under `overlays/` only and hydrate flat `manifests.yaml` files via `./scripts/render_fleet_manifests.sh`                                                                 |
+| `FleetPackage` rollout stalls with `403 Forbidden` on `rootsyncs.configsync.gke.io` or Connect Gateway impersonation | Config Delivery service agent or `connect-agent-sa` lacks required RBAC  | Apply `${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/fleet-package/configdelivery-rbac.yaml` on the affected cluster context                                                          |
+| `gcloud container fleet memberships update` returns `NOT_FOUND` during initial labeling                              | Membership location flag (`--location`) mismatches cluster platform type | Use `--location=global` for Distributed Cloud software only store memberships and `--location="${REGION}"` for the GKE aggregator membership                                           |
+| `FleetPackage` release creation fails with `PERMISSION_DENIED` publishing OCI bundle                                 | `${PUBLISHER_SA_NAME}` lacks Config Delivery publisher IAM role          | Grant `roles/configdelivery.resourceBundlePublisher`, `roles/artifactregistry.writer`, and `roles/logging.logWriter` to `${PUBLISHER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com`   |
+| Store sovereignty check fails with missing `/mnt/models/edge-data/store-N/train.jsonl`                               | Out-of-band dataset staging was skipped after `FleetPackage` rollout     | Run `STORE1_CONTEXT="store-1-ctx" STORE2_CONTEXT="store-2-ctx" "${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/scripts/stage_store_training_data.sh"` once `flwr-trainer` is `Running` |
 
 <!-- mdformat on -->
 
@@ -1434,11 +1636,13 @@ done
 rm -rf "${SOLUTION_HOME}"
 ```
 
-Removing membership labels lets Config Delivery prune `fed-lora-poc` and
-`fed-lora-aggregator` workloads while
+Removing membership labels lets Config Delivery prune `fed-lora-poc` (including
+all four `NetworkPolicy` rules) and `fed-lora-aggregator` workloads while
 `client.lifecycle.config.k8s.io/deletion: detach` preserves the `kube-system`
-observability resource. Phase A retains `ConfigMap/time-slicing-config` and
-`ClusterPolicy/cluster-policy` outside the `FleetPackage`.
+observability resource. Phase A retains `ConfigMap/time-slicing-config`,
+`ClusterPolicy/cluster-policy`, and node-local `/var/mnt/fed-lora-models`
+storage (`Retain` policy); wipe node-local directories manually if
+decommissioning store datasets.
 
 ---
 

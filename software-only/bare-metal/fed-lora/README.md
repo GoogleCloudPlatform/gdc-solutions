@@ -77,23 +77,24 @@ models across edge stores for any modality, lab-proven on
 - **Non-IID knowledge retention:** Preserves asymmetric store knowledge across
   non-IID sites via frozen-A LoRA (FFA-LoRA) and subspace-aware residual
   merging.
-- **Two-phase canary consensus gate:** Quarantines merged candidate adapters
-  until every participating store passes a local base-model judge check, then
-  hot-swaps vLLM (< 100 ms lab-observed).
+- **Two-phase canary consensus gate:** Quarantines merged candidates until
+  server-driven unanimous probe consensus (fail-closed), then hot-swaps vLLM (<
+  100 ms lab-observed).
 - **Two-track fleet delivery:** Decouples Config Delivery `FleetPackage`
   manifest rollouts from Python updates via ~258 KB Flower App Bundles (`.fab`).
 
 ### Architectural principles
 
-- **Data sovereignty by construction:** Enforced by node-local
-  `PersistentVolumeClaim` mounts and Flower gRPC payloads carrying only LoRA-B
-  tensors and scalar metrics.
-- **Keyless cloud identity:** Enforced by Fleet Workload Identity projected
-  tokens exchanged via Security Token Service (STS) with zero static keys.
+- **Data sovereignty by construction:** Enforced by out-of-band
+  `PersistentVolumeClaim` staging (never GitOps or Cloud Storage) and
+  LoRA-B-only gRPC uploads.
+- **Least-privilege keyless identity:** Enforced by dedicated Kubernetes and
+  Google service accounts exchanging projected STS tokens with zero keys.
 - **Outbound-only store networking:** Enforced by persistent SuperNode gRPC
   connections initiated from stores to a regional GKE internal `LoadBalancer`.
-- **Fail-safe serving continuity:** Enforced by try/finally vLLM wake-up hooks,
-  ephemeral trainer subprocess exit, and automatic canary rollback on failure.
+- **Fail-safe serving continuity:** Enforced by try/finally wake-up hooks, a
+  sleep-recovery watchdog, ephemeral subprocess exit, and fail-closed canary
+  rollback.
 - **Modality- and GPU-agnostic sizing:** Enforced by decoupling federation
   transport and PEFT lifecycle from model modality or hardcoded GPU SKUs.
 
@@ -109,20 +110,21 @@ Cloud Fleet.
 
 **Edge store cluster (namespace `fed-lora-poc`, Phase B):**
 
-- **`vllm-gemma4` (`Deployment`, `Service`):** vLLM server (port 8000) serving
-  `google/gemma-4-E2B-it` with LoRA hot-swap and Level-1 sleep mode.
+- **`vllm-gemma4` (`Deployment`, `ClusterIP` `Service`):** Internal vLLM server
+  (port 8000) serving `google/gemma-4-E2B-it` with LoRA hot-swap, Level-1 sleep,
+  and edge network policies.
 - **`flwr-supernode` (`Deployment`, `ClusterIP` `Service`):** CPU-only Flower
   daemon (`flwr/supernode:1.36.0`) holding outbound SuperLink connectivity and
   TCP port 9094 probes.
-- **`flwr-trainer` (`Deployment`):** GPU SuperExec worker running
-  process-isolated, ephemeral quantized QLoRA ClientApp subprocesses and
-  exposing port 9100 metrics.
-- **`shared-model-pvc` (`PersistentVolumeClaim`, `ConfigMap`):** Node-local 50
-  GiB ReadWriteOnce volume at `/mnt/models` storing weights, store `train.jsonl`
-  files, and adapters.
-- **`ar-pull-refresher` (`CronJob`, `ConfigMap`):** 30-minute STS token rotator
-  refreshing image pull secrets alongside Fleet Workload Identity
-  external-account configs.
+- **`flwr-trainer` (`Deployment`):** GPU SuperExec worker (`fl-trainer`) running
+  ephemeral quantized QLoRA subprocesses with read-only checkpoints, a sleep
+  watchdog, and port 9100 metrics.
+- **`shared-model-pvc` (`PersistentVolumeClaim`):** Node-local 50 GiB
+  `ReadWriteOnce` volume at `/mnt/models` storing weights, out-of-band
+  `train.jsonl` datasets, and adapters.
+- **`ar-pull-refresher` (`CronJob`, `ConfigMap`):** Namespace-scoped 30-minute
+  STS rotator refreshing `fed-lora-poc` pull secrets and read-only Workload
+  Identity configs.
 
 **Edge store cluster (Phase A baseline):**
 
@@ -139,14 +141,14 @@ Cloud Fleet.
 **Central Google Cloud hub (namespace `fed-lora-aggregator` and cloud
 services):**
 
-- **`flwr-superlink` (`Deployment`, internal `LoadBalancer` `Service`):**
-  CPU-only coordinator (`flwr/superlink:1.36.0` base) exposing Fleet API (9092),
-  Control/Exec API (9093), and metrics (9100).
-- **Flower ServerApp (`apps/fed-lora` bundle):** Runs Round-0 zeroed seeding,
-  subspace residual merging, and federation-wide canary consensus promotion.
-- **Config Delivery (edge and central FleetPackages):** GitOps release service
-  rolling out release-tag-pinned manifests from a private GitHub repository
-  copy.
+- **`flwr-superlink` (`Deployment`, `Service`):** CPU-only hub
+  (`flwr/superlink:1.36.0`, `fl-superlink`): Fleet API (9092) on internal
+  `LoadBalancer`, Control API (9093) on `ClusterIP`, metrics (9100).
+- **Flower ServerApp (`apps/fed-lora` bundle):** Runs Round-0 seeding,
+  subspace-aware merging, and server-driven two-phase consensus across N stores.
+- **Config Delivery (edge and central FleetPackages):** GitOps service rolling
+  out release-tag-pinned private GitHub manifests via scoped Connect Gateway
+  RBAC.
 - **Cloud Storage, Artifact Registry, and Cloud Monitoring:** Stores round-0
   seeds plus candidate/promoted checkpoints, hosts images, and renders the
   4-quadrant dashboard.
@@ -160,9 +162,9 @@ services):**
 The numbered callouts in the diagram trace one federated round:
 
 1. **GitOps and bundle rollout (1, 1a–1c):** Config Delivery selects store
-   variants by membership `store` label and syncs manifests via RootSync. Then
-   `flwr run` submits the `.fab` bundle to SuperLink (9093) and seeds initial
-   zeroed LoRA-B weights in < 1 ms.
+   variants by `store` label and syncs via RootSync. Then `flwr run` submits the
+   `.fab` bundle to `ClusterIP` `flwr-server-service` (9093) via port-forward,
+   seeding zeroed LoRA-B weights (< 1 ms).
 2. **Sleep handoff and local QLoRA (2a–2d, 3):** SuperNode dispatches tasks
    (9094) to the trainer, spawning a ClientApp subprocess that triggers vLLM
    Level-1 sleep. It runs quantized frozen-A QLoRA with proximal and
@@ -175,14 +177,15 @@ The numbered callouts in the diagram trace one federated round:
    frozen-A LoRA with sign-consistent pruning and SVD subspace residual
    projection, preserving asymmetric store knowledge without uniform-averaging
    dilution.
-5. **Canary quarantine and consensus gate (5):** Merged weights stage in Cloud
-   Storage under `checkpoints/candidate/round-N/`. Every store evaluates the
-   candidate locally using the resident frozen base model in vLLM as a zero-VRAM
-   judge; unanimous store consensus publishes to `checkpoints/promoted/` and
-   `checkpoints/round-N/` (otherwise rollback retains the prior adapter).
-6. **Live serving hot-swap (6a–6b):** Stores pull the promoted adapter onto
-   `/mnt/models` and call `/v1/load_lora_adapter` on vLLM (8000) (< 100 ms
-   lab-observed) with zero restarts. See
+5. **Canary quarantine and server consensus (5):** ServerApp stages
+   `checkpoints/candidate/round-N/` while stores run local deterministic probes
+   (plus advisory base-model telemetry) without promoting. Unanimous pass
+   publishes `checkpoints/promoted/` and `checkpoints/round-N/`; missing or
+   failed consensus fails closed.
+6. **Server-driven promotion and hot-swap (6a–6b):** A promotion-sync round
+   dispatches the server verdict to all stores. Approved adapters commit on
+   `/mnt/models` and hot-swap vLLM (8000) (< 100 ms lab-observed) with zero
+   restarts. See
    [Example Flower app and algorithm parameters](docs/user-guide.md#example-flower-app-and-algorithm-parameters)
    in the SUG.
 
@@ -239,16 +242,16 @@ SUG):
 
 <!-- mdformat off -->
 
-| Component                                                      | Managed by                               | Notes                                                                                                 |
-| :------------------------------------------------------------- | :--------------------------------------- | :---------------------------------------------------------------------------------------------------- |
-| **Edge servers, GPUs, and store WAN**                          | Customer                                 | Bare-metal hosts, power, local disk (`/var/mnt/fed-lora-models`), and private routing to Google Cloud |
-| **Distributed Cloud software only clusters (1.36.0)**          | Customer (Google-supported software)     | Customer manages OS and cluster lifecycle; Google supports platform binaries and Fleet agents         |
-| **NVIDIA GPU Operator (v26.7.0, driver 595.91.07)**            | Customer                                 | Customer configures ClusterPolicy and time-slicing per GDC compatibility matrices                     |
-| **GKE, Fleet Config Delivery, and Cloud Storage**              | Google                                   | Managed control planes, FleetPackage rollout pipeline, Workload Identity pools, and bucket storage    |
-| **Fed-LoRA manifests and `apps/fed-lora` (reference package)** | Google (Solution — Apache-2.0 reference) | Reference assets in `GoogleCloudPlatform/gdc-solutions`; customer owns their private repository copy  |
-| **Flower (flwr 1.36.0), vLLM, and PEFT libraries**             | Customer (open-source upstream)          | Apache-2.0 OSS frameworks built into customer Artifact Registry containers and app bundles            |
-| **Foundation weights and store datasets**                      | Customer                                 | Customer accepts model terms (such as Gemma terms) and governs local data quality and privacy         |
-| **Cloud Monitoring, Cloud Logging, and collectors**            | Joint                                    | Google operates Managed Service for Prometheus backends; customer manages dashboards and alerts       |
+| Component                                                      | Managed by                              | Notes                                                                                                 |
+| :------------------------------------------------------------- | :-------------------------------------- | :---------------------------------------------------------------------------------------------------- |
+| **Edge servers, GPUs, and store WAN**                          | Customer                                | Bare-metal hosts, power, local disk (`/var/mnt/fed-lora-models`), and private routing to Google Cloud |
+| **Distributed Cloud software only clusters (1.36.0)**          | Customer (Google-supported software)    | Customer manages OS and cluster lifecycle; Google supports platform binaries and Fleet agents         |
+| **NVIDIA GPU Operator (v26.7.0, driver 595.91.07)**            | Customer                                | Customer configures ClusterPolicy and time-slicing per GDC compatibility matrices                     |
+| **GKE, Fleet Config Delivery, and Cloud Storage**              | Google                                  | Managed control planes, FleetPackage rollout pipeline, Workload Identity pools, and bucket storage    |
+| **Fed-LoRA manifests and `apps/fed-lora` (reference package)** | Google (Solution: Apache-2.0 reference) | Reference assets in `GoogleCloudPlatform/gdc-solutions`; customer owns their private repository copy  |
+| **Flower (flwr 1.36.0), vLLM, and PEFT libraries**             | Customer (open-source upstream)         | Apache-2.0 OSS frameworks built into customer Artifact Registry containers and app bundles            |
+| **Foundation weights and store datasets**                      | Customer                                | Customer accepts model terms (such as Gemma terms) and governs local data quality and privacy         |
+| **Cloud Monitoring, Cloud Logging, and collectors**            | Joint                                   | Google operates Managed Service for Prometheus backends; customer manages dashboards and alerts       |
 
 <!-- mdformat on -->
 
@@ -274,7 +277,7 @@ tracks (platform parameters live in the
   `fed-lora-edge-package` (`fleet-package/fleetpackage-edge.yaml`) and
   `fed-lora-central-package` (`fleet-package/fleetpackage-central.yaml`),
   selecting store overlays via membership label `store` from
-  `software-only/bare-metal/fed-lora/{apps/fed-lora/, base/, overlays/, prerequisites/, fleet-package/, scripts/, docker/, config/}`.
+  `software-only/bare-metal/fed-lora/{apps/fed-lora/, base/, overlays/, prerequisites/, fleet-package/, samples/, scripts/, docker/, config/}`.
 - **Bundle and GitHub pipeline:** Track 2 ships `apps/fed-lora` as a ~258 KB
   `.fab` archive via `flwr run` without container rebuilds; Track 1 reconciles
   GitHub-backed `FleetPackage` sources via a lab-validated Cloud Build 2nd-gen
@@ -283,17 +286,17 @@ tracks (platform parameters live in the
 
 ### Services and logic
 
-- **vLLM serving (port 8000):** Runs `pytorch-vllm-serve:gemma4` on one GPU
-  slice with dynamic runtime LoRA hot-swapping, Level-1 sleep/wake control, and
-  bounded GPU memory reservation.
+- **vLLM serving (port 8000):** Runs `pytorch-vllm-serve:gemma4` behind
+  `ClusterIP` `vllm-service` on one GPU slice with LoRA hot-swapping, Level-1
+  sleep/wake, and bounded GPU memory.
 - **SuperNode (port 9094) and trainer (port 9100):** CPU-only SuperNode connects
   outbound to SuperLink 9092; GPU trainer runs process-isolated
   `flower-superexec` workers for quantized frozen-A QLoRA with base-model
   proximal anchoring.
-- **SuperLink (ports 9092, 9093, 9100) and ServerApp:** CPU-only GKE service
-  behind internal LoadBalancer `flwr-superlink-service` (ingress restricted to
-  store egress CIDRs), coordinating subspace-aware LoRA merging and
-  federation-wide canary consensus promotion.
+- **SuperLink (ports 9092, 9093, 9100) and ServerApp:** Internal LoadBalancer
+  `flwr-superlink-service` exposes Fleet API (9092) only to store CIDRs.
+  `ClusterIP` `flwr-server-service` isolates Control API (9093); ServerApp runs
+  merging and two-phase consensus.
 
 ### Observability and Google Cloud integration
 
@@ -334,11 +337,12 @@ tracks (platform parameters live in the
 
 ### Availability and reliability
 
-- **Guaranteed wake-up hooks:** Training and evaluation wrap sleep calls in
-  try/finally blocks so `/wake_up` restores inference even on exceptions.
-- **Quarantined promotion:** Degraded rounds stay isolated under
-  `checkpoints/candidate/` while stores keep serving the promoted adapter
-  uninterrupted.
+- **Guaranteed wake-up recovery:** Training wraps sleep in try/finally wake-up
+  hooks. A `flwr-trainer` watchdog calls `/wake_up` if a subprocess crashes
+  while sleeping.
+- **Fail-closed quarantined promotion:** Candidates stay isolated until a
+  promotion-sync round confirms unanimous consensus. Failed, stale, or timed-out
+  checks keep the prior adapter.
 - **In-memory SuperLink state:** SuperLink `state.db` is not persisted in the
   reference package; pod restarts reset active runs while preserving durable
   checkpoints and promoted adapters in Cloud Storage.
@@ -361,20 +365,19 @@ tracks (platform parameters live in the
 
 ### Security and compliance
 
-- **Data-egress boundary:** Raw `train.jsonl` records and customer prompts never
-  leave `shared-model-pvc`; only compact LoRA-B adapter tensors and scalar
-  metrics leave the store.
-- **Keyless identity and outbound networking:** Pods exchange projected Workload
-  Identity tokens (`svc.id.goog`) with zero JSON keys. Stores connect outbound
-  on TCP 9092 to internal GKE LoadBalancer `flwr-superlink-service`, restricted
-  to store egress CIDRs to avoid `0.0.0.0/0` firewall purges.
-- **Control-endpoint restriction:** vLLM development control endpoints exposing
-  unauthenticated sleep and runtime adapter routes on port 8000 must stay
-  ClusterIP-internal or ingress-restricted in production.
-- **Production hardening backlog:** Kubernetes network policies, Flower gRPC
-  mTLS, SuperNode auth (plaintext in the reference package), SecAgg+, and
-  differential privacy are unimplemented. Add these controls before production
-  exposure.
+- **Data-egress boundary:** Raw `train.jsonl` files stage out-of-band onto
+  `shared-model-pvc` (never GitOps, ConfigMaps, or Cloud Storage). Only LoRA-B
+  tensors and metrics leave the store.
+- **Split least-privilege identities:** Dedicated `fl-trainer` maps to a
+  read-only edge GSA (IAM-conditioned to round and promoted checkpoints; zero
+  writes). Central `fl-superlink` writes checkpoints; `ar-pull-refresher` stays
+  namespace-scoped.
+- **Network isolation:** Internal LoadBalancer `flwr-superlink-service` exposes
+  only port 9092 to store CIDRs (avoiding `0.0.0.0/0` purges). Port 9093 and
+  edge port 8000 stay `ClusterIP`-only behind default-deny edge policies.
+- **Production hardening backlog:** Flower gRPC mTLS, SuperNode auth (plaintext
+  Fleet API), SecAgg+, and differential privacy remain unimplemented. Add them
+  before production exposure.
 
 ---
 
@@ -407,7 +410,8 @@ tracks (platform parameters live in the
 ### Non-IID aggregation: frozen-A LoRA with subspace-aware merging and canary gating versus plain FedAvg
 
 - **Selected option:** Frozen-A LoRA (FFA-LoRA) with subspace-aware residual
-  merging, proximal base-model anchoring, and a store canary consensus gate.
+  merging, proximal base-model anchoring, and a server-driven store canary
+  consensus gate.
 - **Rationale:** Plain FedAvg over both LoRA matrices introduces bilinear
   cross-term noise and dilutes site-specific knowledge by 1/N across N stores;
   freezing LoRA-A and projecting orthogonal subspace residuals preserves
@@ -430,26 +434,27 @@ tracks (platform parameters live in the
 
 ### Store-to-cloud networking: outbound-only gRPC to an internal load balancer versus inbound store endpoints
 
-- **Selected option:** Outbound gRPC initiated from store SuperNodes to a
-  regional GKE internal LoadBalancer (port 9092) restricted to store egress
-  CIDRs.
+- **Selected option:** Outbound gRPC to internal LoadBalancer
+  `flwr-superlink-service` (port 9092 only, store CIDRs), keeping Control API
+  (9093) `ClusterIP`-only on `flwr-server-service`.
 - **Rationale:** Stores sit behind NAT and strict firewalls blocking inbound
   traffic; outbound gRPC traverses private VPN/Interconnect links with zero
   inbound store ports.
-- **Alternatives rejected:** Hub-to-store push requires per-store inbound
-  firewall pinholes; public SuperLink IPs widen internet exposure.
+- **Alternatives rejected:** Hub-to-store push needs inbound firewall pinholes;
+  exposing port 9093 on the LoadBalancer or public IPs widens job-submission
+  exposure.
 
-### Quality gating: edge-local base-model judge versus cloud LLM judges and regex checks
+### Quality gating: edge-local deterministic probes and zero-VRAM judge versus cloud judges
 
-- **Selected option:** Edge-local canary evaluation using the frozen
-  `google/gemma-4-E2B-it` base model resident in vLLM (with the candidate
-  adapter disabled for judging) and unanimous federation consensus.
-- **Rationale:** Uses 0 MB extra VRAM, keeps evaluation data in-store, catches
-  numeric fabrications and abstention regressions missed by regexes, and avoids
-  cloud judge latency or cost.
-- **Alternatives rejected:** Cloud LLM judges add external dependencies and
-  egress; regex checks missed paraphrases and subtle hallucinations in lab
-  audits.
+- **Selected option:** Edge-local two-pass canary combining authoritative
+  deterministic probes with a zero-VRAM base-model judge (advisory default,
+  opt-in enforceable) behind server-driven unanimous consensus.
+- **Rationale:** Keeps evaluation local with 0 MB extra VRAM. Deterministic
+  probes ensure reproducible gating; the resident base model adds advisory
+  telemetry (reporting unavailability honestly, or failing closed when enforced)
+  without cloud egress.
+- **Alternatives rejected:** Cloud judges add dependencies, cost, and egress.
+  LLM-only gating risks non-deterministic false rejections on valid paraphrases.
 
 ---
 
@@ -474,9 +479,9 @@ tracks (platform parameters live in the
   [Hardware constraints](#hardware-constraints) equations before rollout.
 - **Brief serving pause:** Single-GPU stores pause serving for ~40 s per round
   (lab-observed) during Level-1 sleep training.
-- **PoC security gaps:** Network policies, Flower gRPC mTLS/auth, SecAgg+, and
-  differential privacy are unset in the reference package. Restrict network
-  access to vLLM sleep and adapter control routes on port 8000.
+- **PoC security gaps:** Flower mTLS, SuperNode auth, SecAgg+, and differential
+  privacy remain unset. Front `vllm-service` with an allowlisting proxy for
+  external store apps.
 - **Ephemeral SuperLink state:** In-memory `state.db` resets active runs on
   SuperLink restart, though Cloud Storage checkpoints and promoted adapters
   persist.

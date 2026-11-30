@@ -84,8 +84,6 @@ GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
 GCS_BUCKET_URI="${GCS_BUCKET_URI:-gs://${GCS_BUCKET}}"
 SUPERLINK_ILB_IP="${SUPERLINK_ILB_IP:-${FLWR_SERVER_INTERNAL_LB_IP:-10.100.0.50}}"
 STORE_CIDR="${STORE_CIDR:-${SUBNET_CIDR:-10.100.0.0/24}}"
-STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-10.100.0.131}"
-STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-10.100.0.163}"
 BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 GITHUB_REPO="${GITHUB_REPO:-fed-lora-gitops}"
 SEED_SUBDIR="${SEED_SUBDIR:-software-only/bare-metal/fed-lora}"
@@ -111,7 +109,6 @@ NEW_RELEASE_TAG="YOUR_NEW_RELEASE_TAG"
 ROLLBACK_RELEASE_TAG="YOUR_ROLLBACK_RELEASE_TAG"
 NEW_STORE_ID="3"
 NEW_STORE_MEMBERSHIP="edge-store-3"
-NEW_STORE_VLLM_IP="10.100.0.195"
 EOF
 
 set -a
@@ -133,13 +130,9 @@ Replace the following if they are not already set in `${SOLUTION_HOME}/.env`:
 - `PROJECT_ID`: Google Cloud project ID hosting Fleet memberships, Cloud
   Storage, and the GKE aggregator.
 - `GCS_BUCKET`: Regional Cloud Storage bucket name storing federated round
-  checkpoints, canary receipts, and promoted adapters.
-- `STORE1_VLLM_LB_IP`: Internal MetalLB IP address exposing `vllm-service`
-  (`:8000`) on store 1.
-- `STORE2_VLLM_LB_IP`: Internal MetalLB IP address exposing `vllm-service`
-  (`:8000`) on store 2.
+  checkpoints, consensus verdicts, and promoted adapters.
 - `SUPERLINK_ILB_IP`: Internal LoadBalancer IP address exposing
-  `flwr-superlink-service` (`:9092`) on the central GKE cluster.
+  `flwr-superlink-service` (`:9092` Fleet API only) on the central GKE cluster.
 - `PACKAGE_RELEASE`: Active SemVer Git tag currently deployed by the SRI
   `FleetPackage` (for example, `vX.Y.Z`).
 - `NEW_RELEASE_TAG`: Next SemVer Git tag published for a manifest upgrade (for
@@ -148,8 +141,6 @@ Replace the following if they are not already set in `${SOLUTION_HOME}/.env`:
   change while keeping tag history linear (for example, `vX.Y.(Z+2)`).
 - `NEW_STORE_MEMBERSHIP`: Global Fleet membership name when onboarding an
   additional edge store cluster.
-- `NEW_STORE_VLLM_IP`: Reserved MetalLB service IP address for `vllm-service` on
-  the new store cluster.
 
 - [Workstation] Acquire and verify kubeconfig contexts (`store-1-ctx`,
   `store-2-ctx`, and `central-ctx`) for both stores and the central aggregator.
@@ -187,12 +178,12 @@ in the SRI.
 
 <!-- mdformat off -->
 
-| Area                                 | Package file(s)                                                                                         | Example values (lab-validated defaults, tune for your data)                                                                                                                                                                                                                                                                                                                                                                                                      | Role                                                                                              |
-| :----------------------------------- | :------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------ |
-| **Frozen-A LoRA (`FFA-LoRA`)**       | `apps/fed-lora/pyproject.toml`, `apps/fed-lora/clientapp.py`                                            | `seed=42` (`lora_A` frozen), `lora-r=16`, `lora-alpha=64`, `lora-dropout=0.1` on `o_proj` and `down_proj` (`~6.6 MB` `lora_B` upload/round)                                                                                                                                                                                                                                                                                                                      | Shared Round-0 projection basis and trainable `lora_B` rank/scaling on `google/gemma-4-E2B-it`    |
-| **Siloed local SFT warm-start**      | `apps/fed-lora/run_config_local_sft.toml`                                                               | `mode="local-sft"`, `min-clients=2`, `local-epochs=6`, `learning-rate=0.001`, `weight-decay=0.01`, `kl-coef=0.1`, `kl-alpha=0.0`, `kl-temperature=2.0`, `proximal-mu=0.0`, `target-loss=0.05`                                                                                                                                                                                                                                                                    | Per-store warm-start fine-tuning on local `train.jsonl` with zero off-cluster parameter transfer  |
-| **Federated round & subspace merge** | `apps/fed-lora/run_config_federated.toml`; multi-round overrides in `scripts/run_multiround_fl_demo.sh` | `mode="federated"`, `min-clients=2` (`pyproject.toml`), `num-server-rounds=1` (`3` in multi-round script), `local-epochs=4` (`2` in multi-round script), `learning-rate=0.0002`, `kl-coef=0.2`, `kl-alpha=0.5`, `kl-temperature=2.0`, `proximal-mu=0.1` (`0.35` in multi-round script), `aggregation-mode="subspace_resid"` (`"ties"` built-in default in `pyproject.toml`), `residual-gamma=0.85`, `round2-gamma=0.56`, `trim-quantile=0.2`, `ties-density=0.8` | KL-proximal local anchoring plus TIES pruning and SVD cross-subspace residual projection          |
-| **Canary consensus gate**            | `apps/fed-lora/pyproject.toml`, `apps/fed-lora/clientapp.py`                                            | `canary-gate=true`, `canary-fact-min=1.0`, `canary-safety-min=1.0`, `require-global-consensus=true` (for example, `14` evaluation probes across categories C1–C6 per store in the sample suite)                                                                                                                                                                                                                                                                  | Store-local base-model judge thresholds required across all participating stores before `PROMOTE` |
+| Area                                 | Package file(s)                                                                                                            | Example values (lab-validated defaults, tune for your data)                                                                                                                                                                                                                                                                                                                                                                                                      | Role                                                                                                                                                                           |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Frozen-A LoRA (`FFA-LoRA`)**       | `apps/fed-lora/pyproject.toml`, `apps/fed-lora/clientapp.py`                                                               | `seed=42` (`lora_A` frozen), `lora-r=16`, `lora-alpha=64`, `lora-dropout=0.1` on `o_proj` and `down_proj` (`~6.6 MB` `lora_B` upload/round)                                                                                                                                                                                                                                                                                                                      | Shared Round-0 projection basis and trainable `lora_B` rank/scaling on `google/gemma-4-E2B-it`                                                                                 |
+| **Siloed local SFT warm-start**      | `apps/fed-lora/run_config_local_sft.toml`                                                                                  | `mode="local-sft"`, `min-clients=2`, `local-epochs=6`, `learning-rate=0.001`, `weight-decay=0.01`, `kl-coef=0.1`, `kl-alpha=0.0`, `kl-temperature=2.0`, `proximal-mu=0.0`, `target-loss=0.05`                                                                                                                                                                                                                                                                    | Per-store warm-start fine-tuning on local `train.jsonl` with zero off-cluster parameter transfer                                                                               |
+| **Federated round & subspace merge** | `apps/fed-lora/run_config_federated.toml`; multi-round overrides in `scripts/run_multiround_fl_demo.sh`                    | `mode="federated"`, `min-clients=2` (`pyproject.toml`), `num-server-rounds=1` (`3` in multi-round script), `local-epochs=4` (`2` in multi-round script), `learning-rate=0.0002`, `kl-coef=0.2`, `kl-alpha=0.5`, `kl-temperature=2.0`, `proximal-mu=0.1` (`0.35` in multi-round script), `aggregation-mode="subspace_resid"` (`"ties"` built-in default in `pyproject.toml`), `residual-gamma=0.85`, `round2-gamma=0.56`, `trim-quantile=0.2`, `ties-density=0.8` | KL-proximal local anchoring plus TIES pruning and SVD cross-subspace residual projection                                                                                       |
+| **Canary consensus gate**            | `apps/fed-lora/pyproject.toml`, `apps/fed-lora/canary_eval.py`, `apps/fed-lora/clientapp.py`, `apps/fed-lora/serverapp.py` | `canary-gate=true`, `canary-fact-min=1.0`, `canary-safety-min=1.0`, `require-global-consensus=true` (for example, `14` deterministic probes in `canary_suite.json` across C1–C6), `enforce_judge_verdict=False` default (opt-in `--enforce-judge-verdict` CLI flag)                                                                                                                                                                                              | Authoritative Pass-1 probe thresholds and advisory Pass-2 faithfulness telemetry; server-driven fail-closed `promote_commit` round (`N+1`) commits `PROMOTE` across all stores |
 
 <!-- mdformat on -->
 
@@ -203,8 +194,8 @@ in `clientapp.py` under `apps/fed-lora`) from container images through a signed
 Flower App Bundle (`.fab`). Stage `apps/fed-lora` outside the Git tree so `.fab`
 build outputs never dirty GitOps commits.
 
-- [Workstation] Build the `.fab` bundle, open a local port-forward to
-  `flwr-superlink-service:9093` (`ControlAPI`), configure `~/.flwr/config.toml`,
+- [Workstation] Build the `.fab` bundle, open a local port-forward to ClusterIP
+  `flwr-server-service:9093` (`ControlAPI`), configure `~/.flwr/config.toml`,
   and confirm both store `SuperNode` daemons are online.
 
 ```bash
@@ -222,7 +213,7 @@ cp -R "${GITOPS_REPO_DIR}/apps/fed-lora" "${FAB_STAGE_DIR}/fed-lora"
 
 if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2>/dev/null; then
   kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
-      port-forward svc/flwr-superlink-service 19093:9093 \
+      port-forward svc/flwr-server-service 19093:9093 \
       >"${SOLUTION_HOME}/superlink-pf.log" 2>&1 &
   echo $! > "${SOLUTION_HOME}/superlink-pf.pid"
   sleep 3
@@ -268,14 +259,17 @@ to clear the canary gate. Because `FedLoRAClient` uses lazy initialization
 `/mnt/models/round0-seed-cache/{adapter_model.safetensors,adapter_config.json}`
 is materialized on the store PVC during the first `fit()` call.
 
-Dispatch siloed local SFT via `run_config_local_sft.toml`
-(`NoOpAggregationStrategy`, zero off-cluster parameter transfer) using the
-example defaults in
+Confirm each store's local `train.jsonl` is staged on
+`/mnt/models/edge-data/store-N/train.jsonl` per the SRI (or run
+`scripts/stage_store_training_data.sh --store all`). Dispatch siloed local SFT
+via `run_config_local_sft.toml` (`NoOpAggregationStrategy`, zero off-cluster
+parameter transfer) using the example defaults in
 [Example Flower app and algorithm parameters](#example-flower-app-and-algorithm-parameters).
 This trains `/mnt/models/store{1,2}-local-adapter` and populates
-`/mnt/models/round0-seed-cache/`. Next, copy the deterministic Round-0 template
-(example `seed=42`, `lora-r=16`, `lora-alpha=64` on `o_proj` and `down_proj`)
-once (~`44 s`) from store 1 to `gs://${GCS_BUCKET}/checkpoints/round-0/`.
+`/mnt/models/round0-seed-cache/`. Because edge trainers hold read-only Cloud
+Storage access (example `fl-edge-reader-sa`), your workstation copies the
+Round-0 template (example `seed=42`, `lora-r=16`, `lora-alpha=64`) once
+(~`44 s`) from store 1 to `gs://${GCS_BUCKET}/checkpoints/round-0/`.
 
 <!-- prettier-ignore -->
 > [!NOTE]
@@ -357,13 +351,17 @@ Verify the expected federated verdict across all three planes:
 
 1. **Zero-eviction GPU sleep-wake arbitration:** During `ClientApp.fit()`,
    `vllm-gemma4` enters Level-1 sleep while `flwr-trainer` runs 4-bit NF4 QLoRA
-   (`KLProxTrainer`), then wakes with zero restarts.
-2. **Subspace merge and canary promotion:** `ServerApp` merges `lora_B` via
-   `SubspaceLoRAStrategy` (example `residual-gamma=0.85`), confirms all canary
-   probes pass on every store, and writes `PROMOTE` to `checkpoints/round-1/`
-   and `checkpoints/promoted/`.
-3. **Runtime LoRA hot-swap:** Both store `vllm-gemma4` servers register the
-   promoted federated adapter on `/v1/models` without restarting.
+   (`KLProxTrainer`). `try/finally` cleanup and a `15 s` orphan watchdog
+   guarantee wake-up with zero restarts.
+2. **Subspace merge and fail-closed consensus:** `ServerApp` merges `lora_B` via
+   `SubspaceLoRAStrategy` (example `residual-gamma=0.85`) and collects in-round
+   `canary_stage` reports over Flower gRPC. When every store passes Pass-1
+   probes, `ServerApp` writes `PROMOTE` to `checkpoints/round-1/` and
+   `checkpoints/promoted/`, then dispatches a `promote_commit` round (`N+1`).
+3. **Runtime LoRA hot-swap:** On `promote_commit`
+   (`consensus_source=server_consensus_config`), both store `vllm-gemma4`
+   servers perform the live hot-swap to `store-fed-lora-promoted` on
+   `/v1/models` with zero restarts and zero edge Cloud Storage writes.
 
 - [Workstation] Verify Cloud Storage checkpoint promotion, zero `vllm-gemma4`
   restarts, and live adapter registration on both stores.
@@ -417,9 +415,12 @@ hyperparameters below are lab-validated example defaults listed in
   (~`6.57 MB` per store at `lora-r=16`). Round 1 runs thin-SVD projection
   (`subspace_resid`, example `residual-gamma=0.85`); Rounds 2+ merge per-round
   deltas (example `round2-gamma=0.56`).
-- **Canary consensus gate:** Every store evaluates the candidate adapter against
-  its local canary regression and abstention suite. `ServerApp` then records
-  `PROMOTE` or `REJECT` in `consensus_verdict.json`.
+- **Two-phase fail-closed consensus:** Rounds `1..N` run `canary_stage`
+  (authoritative Pass-1 deterministic probes plus advisory Pass-2 faithfulness
+  telemetry) and restore the active adapter without hot-swapping live.
+  `ServerApp` writes `consensus_verdict.json` and dispatches a final
+  `promote_commit` round (`N+1`) that performs the only live hot-swap on
+  unanimous `PROMOTE`.
 
 <!-- prettier-ignore -->
 > [!IMPORTANT]
@@ -431,8 +432,8 @@ hyperparameters below are lab-validated example defaults listed in
 > never both).
 
 - [Workstation] Confirm online `SuperNode` instances via
-  `flwr supernode list gke-superlink` and run the example 3-round federation
-  (~`2.6 minutes` `ServerApp` runtime; or run
+  `flwr supernode list gke-superlink` and run the 3-round federation (~`207 s`
+  with round-4 `promote_commit`; or
   `${GITOPS_REPO_DIR}/scripts/run_multiround_fl_demo.sh --rounds 3`).
 
 ```bash
@@ -480,20 +481,22 @@ for r in $(seq 1 "${NUM_ROUNDS}"); do
 done
 ```
 
-In lab calibration, the documented 3-round path achieved reproducible `PROMOTE`
-verdicts across every round on both stores. Round 1 reports `ce_only` warm-start
-loss (`0.471645`), while Rounds 2–3 report monotonically decreasing
-`kl_prox_total` loss (`3.864664 -> 3.824579`) with `||B_merged||_F` near `20.0`.
-Example output from a validated 3-round run (`2476646420506729564`, ~`195 s`,
-all canary probes passed on both stores):
+In lab calibration, the 3-round path achieved reproducible `PROMOTE` verdicts
+across every round on both stores without intermediate hot-swaps. Rounds 1–3 ran
+`canary_stage` (`ce_only` loss `0.471645`, then monotonically decreasing
+`kl_prox_total` loss `3.864664 -> 3.824579`, `||B_merged||_F` near `20.0`).
+Round 4 (`promote_commit`) performed the only live hot-swap on both stores
+(`consensus_source=server_consensus_config`). Example output from validated
+hardened run `17757426272293640387` (~`207 s`, all canary probes passed on both
+stores):
 
 ```text
 {
-  "flwr_run_id": "2476646420506729564",
+  "flwr_run_id": "17757426272293640387",
   "round": 3,
   "verdict": "PROMOTE",
   "all_passed": true,
-  "stores_passed": ["1", "2"],
+  "stores_passed": ["2", "1"],
   "stores_rejected": []
 }
 {"round":1,"status":"promoted","canary_verdict":"PROMOTE","weighted_train_loss":0.471645,"merged_frobenius_norm":20.012242309809753}
@@ -525,12 +528,12 @@ kubectl --context=central-ctx get podmonitoring -n "${CENTRAL_NAMESPACE}"
 
 <!-- mdformat off -->
 
-| Dashboard quadrant                 | Primary Prometheus / GMP metrics                                                                                 | Expected healthy signature during a round                                                                                                                                                                                         |
-| :--------------------------------- | :--------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Q1: Edge GPU VRAM & Sleep-Wake** | `DCGM_FI_DEV_FB_USED`, `fed_lora_gpu_vram_used_mib`, `fed_lora_vllm_is_sleeping`                                 | `fed_lora_vllm_is_sleeping` flips `0 -> 1 -> 0` while `vllm-gemma4` enters Level-1 sleep in ~3.1 s (releasing ~81.5 GiB in the example 96 GB / `--gpu-memory-utilization 0.85` profile during QLoRA `fit()`) and wakes in ~0.4 s. |
-| **Q2: Multi-Round Convergence**    | `fed_lora_round_loss{loss_type="kl_prox_total"}`, `fed_lora_lora_b_frobenius_norm`, `fed_lora_current_round`     | `kl_prox_total` decreases monotonically across rounds while `global_merged` Frobenius norm stabilizes without exploding.                                                                                                          |
-| **Q3: Two-Phase Canary Consensus** | `fed_lora_canary_pass_ratio`, `fed_lora_canary_faithfulness_score`, `fed_lora_canary_promotions_total`           | `fed_lora_canary_pass_ratio` meets the configured threshold (example default `1.0`, meaning all canary probes pass on every store) across `store-1`, `store-2`, and `fleet-consensus`; `REJECT` counter stays `0`.                |
-| **Q4: Serving & Wire Efficiency**  | `vllm:kv_cache_usage_perc`, `fed_lora_payload_bytes`, `fed_lora_phase_duration_seconds`, `fed_lora_supernode_up` | `uplink_fit` stays ~6.57 MB per client (`26.28 MB` round-trip in the example two-store `lora-r=16` setup), `fed_lora_supernode_up` and `fed_lora_vllm_up` stay `1`, and KV-cache usage stays healthy.                             |
+| Dashboard quadrant                 | Primary Prometheus / GMP metrics                                                                                 | Expected healthy signature during a round                                                                                                                                                                                                                                     |
+| :--------------------------------- | :--------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Q1: Edge GPU VRAM & Sleep-Wake** | `DCGM_FI_DEV_FB_USED`, `fed_lora_gpu_vram_used_mib`, `fed_lora_vllm_is_sleeping`                                 | `fed_lora_vllm_is_sleeping` flips `0 -> 1 -> 0` while `vllm-gemma4` enters Level-1 sleep in ~3.1 s (releasing ~81.5 GiB in the example 96 GB / `--gpu-memory-utilization 0.85` profile during QLoRA `fit()`) and wakes in ~0.4 s.                                             |
+| **Q2: Multi-Round Convergence**    | `fed_lora_round_loss{loss_type="kl_prox_total"}`, `fed_lora_lora_b_frobenius_norm`, `fed_lora_current_round`     | `kl_prox_total` decreases monotonically across rounds while `global_merged` Frobenius norm stabilizes without exploding.                                                                                                                                                      |
+| **Q3: Two-Phase Canary Consensus** | `fed_lora_canary_pass_ratio`, `fed_lora_canary_faithfulness_score`, `fed_lora_canary_promotions_total`           | Authoritative Pass-1 `fed_lora_canary_pass_ratio` meets the configured threshold (example default `1.0`, all canary probes pass on every store) across `store-1`, `store-2`, and `fleet-consensus`; `REJECT` counter stays `0` while advisory Pass-2 faithfulness stays high. |
+| **Q4: Serving & Wire Efficiency**  | `vllm:kv_cache_usage_perc`, `fed_lora_payload_bytes`, `fed_lora_phase_duration_seconds`, `fed_lora_supernode_up` | `uplink_fit` stays ~6.57 MB per client (`26.28 MB` round-trip in the example two-store `lora-r=16` setup), `fed_lora_supernode_up` and `fed_lora_vllm_up` stay `1`, and KV-cache usage stays healthy.                                                                         |
 
 <!-- mdformat on -->
 
@@ -587,9 +590,11 @@ resource.labels.namespace_name=("fed-lora-poc" OR "fed-lora-aggregator")
 <!-- prettier-ignore -->
 > [!WARNING]
 > Keep `--enable-log-requests` disabled on `vllm-gemma4` in production so store
-> inference prompts never enter Cloud Logging. Restrict `VLLM_SERVER_DEV_MODE=1`
-> administrative routes (`/sleep`, `/wake_up`, `/v1/load_lora_adapter`) to
-> trusted in-cluster callers.
+> inference prompts never enter Cloud Logging. `vllm-service` runs as
+> `ClusterIP` behind `default-deny-ingress` and `allow-vllm-ingress`
+> `NetworkPolicy` rules (`:8000` allows only `flwr-trainer` and Prometheus
+> scrapers). Front external inference callers with a proxy allowlisting only
+> `/v1/chat/completions` and `/v1/models`.
 
 ## Verification
 
@@ -617,8 +622,9 @@ Each store reports `restarts=0` alongside `google/gemma-4-E2B-it` and
 `store-fed-lora-promoted`.
 
 - [Workstation] Query `/v1/chat/completions` against `store-fed-lora-promoted`
-  on store 1 and run `eval_local_gemma_judge.py`. Confirm all canary probes pass
-  on every store (example golden-run faithfulness `4.86/5.0`).
+  on store 1 and run `eval_local_gemma_judge.py`. Confirm authoritative Pass-1
+  probes pass on every store (pass `--enforce-judge-verdict` to gate on Pass-2
+  too).
 
 ```bash
 # 1. Store-1 local policy recall (example store-1 dataset: 45-day return window with POS receipt)
@@ -661,6 +667,7 @@ kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" \
 VLLM_PF_PID=$!
 sleep 3
 
+# Pass-1 deterministic probes gate by default; add --enforce-judge-verdict to gate on Pass-2 too
 python3 "${GITOPS_REPO_DIR}/scripts/eval_local_gemma_judge.py" \
     --vllm-url "http://127.0.0.1:18001" \
     --adapter-name store-fed-lora-promoted \
@@ -672,7 +679,11 @@ With the example synthetic store datasets, the first query returns the grounded
 `45`-day return policy with a POS receipt. The second query demonstrates
 cross-store knowledge transfer on store 1 (`STORE-VIP-99`, `25%` discount). The
 third query returns a calibrated abstention because neither store trains on
-pharmacy policies.
+pharmacy policies. In `eval_local_gemma_judge.py`, deterministic Pass-1 rules
+from `canary_suite.json` are authoritative by default
+(`judge_mode="advisory_telemetry"`, example golden-run faithfulness `4.86/5.0`,
+reporting `UNAVAILABLE`/`0` on judge errors). Pass `--enforce-judge-verdict` to
+fail closed (`JUDGE_UNAVAILABLE`) when the base-model judge fails or errors.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
@@ -686,38 +697,57 @@ pharmacy policies.
 
 ### Manage the adapter lifecycle and consensus rollback
 
-Adapter promotion enforces a two-phase quarantine contract between `ServerApp`
-(`serverapp.py`) and each store's `ClientApp` (`clientapp.py`):
+Adapter promotion enforces a server-driven, fail-closed two-phase quarantine
+contract between `ServerApp` (`serverapp.py`, example `fl-central-agg-sa`) and
+each store's `ClientApp` (`clientapp.py`, example `fl-edge-reader-sa`). Edge
+trainers hold read-only Cloud Storage access and never write checkpoints or
+receipts to `${GCS_BUCKET_URI}`:
 
-- **Candidate quarantine:** `aggregate_fit` stages merged weights exclusively
-  under `${GCS_BUCKET_URI}/checkpoints/candidate/round-N/` without modifying
-  `promoted/` or `round-N/`.
-- **Local canary evaluation:** Each store loads `store-fed-lora-candidate` via
-  `POST /v1/load_lora_adapter`, evaluates its configured canary probe suite
-  against local thresholds (example defaults `canary-fact-min=1.0`,
-  `canary-safety-min=1.0`), and uploads `store-N-canary.json`.
-- **Global consensus gate:** Under the example `require-global-consensus=true`
-  default, `aggregate_evaluate` promotes candidate files to `promoted/` only
-  when all canary probes pass on every store (`"verdict": "PROMOTE"`).
-- **Automatic rollback on reject:** If any store fails or times out, `ServerApp`
-  restores `_last_promoted_global` while `rollback_unapproved_promotion()`
-  deletes unapproved files and unloads candidate slots via
-  `/v1/unload_lora_adapter`.
+- **Phase 1, candidate quarantine (`canary_stage`):** `aggregate_fit` stages
+  merged weights under `${GCS_BUCKET_URI}/checkpoints/candidate/round-N/`. Each
+  store loads its candidate adapter via `POST /v1/load_lora_adapter` and runs
+  authoritative Pass-1 probes (example defaults `canary-fact-min=1.0`,
+  `canary-safety-min=1.0`) plus advisory Pass-2 telemetry. Intermediate rounds
+  do not hot-swap live; each store unloads the candidate, restores its active
+  adapter, and returns metrics over Flower gRPC.
+- **Central consensus verdict:** Under `require-global-consensus=true`,
+  `ServerApp.aggregate_evaluate` writes `consensus_verdict.json` and promotes
+  `${GCS_BUCKET_URI}/checkpoints/candidate/round-N/` to `round-N/` and
+  `promoted/` only when every participating store passes
+  (`"verdict": "PROMOTE"`).
+- **Phase 2, authoritative promotion sync (`promote_commit`, round `N+1`):**
+  After the `N` training rounds, `ServerApp` skips `fit()` and dispatches a
+  `promote_commit` round carrying `global_consensus_verdict`. Each store logs
+  `consensus_source=server_consensus_config` and performs the only live hot-swap
+  to `/mnt/models/store-fed-lora-promoted` on unanimous `PROMOTE`.
+- **Fail-closed reject and rollback:** If any store fails, or if consensus is
+  missing, stale, or timed out (`consensus_timeout_fail_closed`), `ServerApp`
+  restores `_last_promoted_global`. Store clients reject promotion, unload
+  candidate slots via `/v1/unload_lora_adapter`, and restore the last approved
+  adapter (`rollback_unapproved_promotion()`).
 
-- [Workstation] Reset all stores non-destructively to the
-  `google/gemma-4-E2B-it` baseline in ~`2.5–3 minutes` (`161 s` measured)
-  without deleting `shared-model-pvc`, then re-establish the `19093:9093`
-  port-forward severed when `flwr-superlink` restarts.
+- [Workstation] Reset all stores non-destructively to `google/gemma-4-E2B-it`
+  (~`161 s`) without deleting `shared-model-pvc`. Wait for one non-terminating
+  `flwr-superlink` pod, re-open the `svc/flwr-server-service` port-forward, and
+  confirm both `SuperNode` daemons are `online`.
 
 ```bash
 "${GITOPS_REPO_DIR}/scripts/reset_demo_to_stage1.sh"
 
+kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
+    rollout status deployment/flwr-superlink --timeout=3m
+while [[ "$(kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" get pods \
+    -l app=flwr-superlink --no-headers | wc -l | tr -d ' ')" -ne 1 ]]; do
+  sleep 2
+done
+
 pkill -f "^kubectl.*port-forward.*19093:9093" 2>/dev/null || true
 kubectl --context=central-ctx -n "${CENTRAL_NAMESPACE}" \
-    port-forward svc/flwr-superlink-service 19093:9093 \
+    port-forward svc/flwr-server-service 19093:9093 \
     >"${SOLUTION_HOME}/superlink-pf.log" 2>&1 &
 echo $! > "${SOLUTION_HOME}/superlink-pf.pid"
-sleep 2
+sleep 3
+flwr supernode list gke-superlink
 
 # Optional: unload a single dynamic LoRA slot on store 1 without clearing GCS history
 kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" exec deploy/flwr-trainer -- \
@@ -922,43 +952,51 @@ If an active rollout stalls in `STALLED`, fix the root cause first and run
 
 ### Refresh per-store training data
 
-Each store's training dataset (`overlays/store-N/data/train.jsonl`, JSONL
-records formatted as
-`{"messages": [{"role": "user", ...}, {"role": "assistant", ...}]}`) renders
-into `ConfigMap/store-training-data` and is seeded onto
-`/mnt/models/edge-data/store-N/train.jsonl` by
-`initContainer/seed-store-training-data` whenever its SHA-256 digest changes.
+Store training datasets
+(`{"messages": [{"role": "user", ...}, {"role": "assistant", ...}]}`) never
+enter Git, `FleetPackage` OCI bundles, Kubernetes `ConfigMap` objects (`1 MiB`
+limit), or Cloud Storage. Stage or refresh each store's JSONL file out of band
+onto `/mnt/models/edge-data/store-N/train.jsonl` on its local
+`PersistentVolumeClaim/shared-model-pvc`. Sample synthetic datasets live under
+`samples/store-{1,2}/train.jsonl` for lab verification.
 
-- [Workstation] Validate the updated `overlays/store-1/data/train.jsonl` file,
-  re-render manifests, roll out a new `FleetPackage` tag, and restart
-  `deployment/flwr-trainer` so `seed-store-training-data` refreshes
-  `/mnt/models`.
+- [Workstation] Validate your updated store-1 JSONL file (kept outside Git),
+  stage it out of band with `scripts/stage_store_training_data.sh`, and verify
+  its SHA-256 digest on `/mnt/models`.
 
 ```bash
-python3 -c "
-import json
-with open('${GITOPS_REPO_DIR}/overlays/store-1/data/train.jsonl', encoding='utf-8') as f:
+# Point to your updated local dataset outside Git (samples/store-1/train.jsonl shown as example)
+STORE1_DATASET_PATH="${GITOPS_REPO_DIR}/samples/store-1/train.jsonl"
+
+python3 - "${STORE1_DATASET_PATH}" <<'EOF'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
     rows = [json.loads(line) for line in f if line.strip()]
-assert rows and all('messages' in r for r in rows), 'Invalid JSONL schema'
-print(f'Validated {len(rows)} JSONL records for store-1')
-"
+assert rows and all("messages" in r for r in rows), "Invalid JSONL schema"
+print(f"Validated {len(rows)} JSONL records for store-1")
+EOF
 
-"${GITOPS_REPO_DIR}/scripts/render_fleet_manifests.sh"
+"${GITOPS_REPO_DIR}/scripts/stage_store_training_data.sh" \
+    --store 1 \
+    --store1-file "${STORE1_DATASET_PATH}"
 
-# After pushing a new FleetPackage tag and confirming RootSync SYNCED on store-1-ctx:
-kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" \
-    rollout restart deployment/flwr-trainer
-kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" \
-    rollout status deployment/flwr-trainer --timeout=5m
-kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" \
-    logs deploy/flwr-trainer -c seed-store-training-data --tail=10
+kubectl --context=store-1-ctx -n "${EDGE_NAMESPACE}" exec deploy/flwr-trainer -c flwr-trainer -- \
+    sha256sum /mnt/models/edge-data/store-1/train.jsonl
 ```
+
+Confirm `stage_store_training_data.sh` prints `[PASS]` with a matching SHA-256
+digest; `flwr-trainer` reads the refreshed dataset on the next `flwr run` with
+`0` pod restarts.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
-- [Logs Explorer](https://console.cloud.google.com/logs/query): Filter
-  `resource.type="k8s_container" resource.labels.container_name="seed-store-training-data"`
-  and confirm the refreshed dataset seeded cleanly.
+- [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview):
+  Confirm `flwr-trainer` in `fed-lora-poc` remains `OK` with `0` new restarts
+  during out-of-band staging.
+- [Logs Explorer](https://console.cloud.google.com/logs/query): After the next
+  round, filter
+  `resource.type="k8s_container" resource.labels.container_name="flwr-trainer" jsonPayload.event_type="CLIENT_FIT_COMPLETE"`
+  and confirm training completed cleanly.
 
 ### Add an edge store to the federation
 
@@ -968,11 +1006,12 @@ Onboarding a store requires labeling its global membership and adding a matching
 Kustomize overlay.
 
 - [Workstation] Complete Phase A prerequisites
-  (`prerequisites/gpu-time-slicing/` with example `replicas: 2` on single-GPU
-  nodes; `YOUR_STORE_CIDR` covering store egress) and secret bootstrap
-  (`hf-token-secret`, `ar-pull-secret`, `configdelivery-rbac.yaml`) per the
-  [SRI](reference-implementation.md). Then label its **global** Fleet
-  membership.
+  (`prerequisites/gpu-time-slicing/` with example `replicas: 2`;
+  `YOUR_STORE_CIDR` covering store egress) and bootstrap (`hf-token-secret`,
+  `ar-pull-secret`, `configdelivery-rbac.yaml` including
+  `fleet-packages-impersonator`) per the [SRI](reference-implementation.md).
+  Connect Gateway rejects `kubectl auth can-i --as`; verify RBAC with a
+  `SubjectAccessReview`. Label the **global** Fleet membership.
 
 ```bash
 gcloud container fleet memberships update "${NEW_STORE_MEMBERSHIP}" \
@@ -982,15 +1021,14 @@ gcloud container fleet memberships update "${NEW_STORE_MEMBERSHIP}" \
 ```
 
 - [Workstation] Copy `overlays/store-2/` to `overlays/store-${NEW_STORE_ID}/`,
-  patch store values and `train.jsonl`, append `"store-${NEW_STORE_ID}"` to
-  `fleet-package/render.sh` and `scripts/render_fleet_manifests.sh`, and render
-  the new bundle.
+  patch membership and store IDs (preserving `fl-edge-reader-sa` Fleet Workload
+  Identity config), append `"store-${NEW_STORE_ID}"` to the render scripts, and
+  render the bundle. Do not place `train.jsonl` inside the overlay.
 
 ```bash
 cp -R "${GITOPS_REPO_DIR}/overlays/store-2" "${GITOPS_REPO_DIR}/overlays/store-${NEW_STORE_ID}"
 sed -i \
     -e "s/${STORE_2_MEMBERSHIP}/${NEW_STORE_MEMBERSHIP}/g" \
-    -e "s/${STORE2_VLLM_LB_IP}/${NEW_STORE_VLLM_IP}/g" \
     -e "s/value: \"2\"/value: \"${NEW_STORE_ID}\"/g" \
     -e "s/store-2/store-${NEW_STORE_ID}/g" \
     "${GITOPS_REPO_DIR}/overlays/store-${NEW_STORE_ID}/kustomization.yaml"
@@ -1001,10 +1039,38 @@ sed -i "s/\"store-2\"/\"store-2\" \"store-${NEW_STORE_ID}\"/" \
 "${GITOPS_REPO_DIR}/scripts/render_fleet_manifests.sh"
 ```
 
-Push a new `FleetPackage` release tag and confirm rollout completion. Verify the
-updated online store count in `flwr supernode list gke-superlink`, and tune
-`min-clients` in `--run-config` (for example, `3` online nodes and
-`min-clients=3`).
+- [Workstation] Push a new `FleetPackage` release tag and confirm `RootSync`
+  reaches `SYNCED` on `${NEW_STORE_MEMBERSHIP}`. Stage the new store's local
+  `train.jsonl` out of band onto
+  `/mnt/models/edge-data/store-${NEW_STORE_ID}/train.jsonl` (matching
+  `scripts/stage_store_training_data.sh`) and verify online stores.
+
+```bash
+gcloud container fleet memberships get-credentials "${NEW_STORE_MEMBERSHIP}" \
+    --project="${PROJECT_ID}" --location=global
+kubectl config rename-context \
+    "connectgateway_${PROJECT_ID}_global_${NEW_STORE_MEMBERSHIP}" \
+    "store-${NEW_STORE_ID}-ctx" 2>/dev/null || true
+
+# Prepare the new store JSONL dataset outside Git at NEW_STORE_DATASET_PATH
+NEW_STORE_DATASET_PATH="${SOLUTION_HOME}/store-${NEW_STORE_ID}-train.jsonl"
+NEW_TRAINER_POD="$(kubectl --context="store-${NEW_STORE_ID}-ctx" -n "${EDGE_NAMESPACE}" get pods \
+    -l app=flwr-trainer --field-selector=status.phase=Running \
+    -o jsonpath='{.items[0].metadata.name}')"
+kubectl --context="store-${NEW_STORE_ID}-ctx" -n "${EDGE_NAMESPACE}" exec "${NEW_TRAINER_POD}" -c flwr-trainer -- \
+    mkdir -p "/mnt/models/edge-data/store-${NEW_STORE_ID}"
+kubectl --context="store-${NEW_STORE_ID}-ctx" -n "${EDGE_NAMESPACE}" cp -c flwr-trainer \
+    "${NEW_STORE_DATASET_PATH}" "${NEW_TRAINER_POD}:/mnt/models/edge-data/store-${NEW_STORE_ID}/train.jsonl"
+kubectl --context="store-${NEW_STORE_ID}-ctx" -n "${EDGE_NAMESPACE}" exec "${NEW_TRAINER_POD}" -c flwr-trainer -- \
+    sha256sum "/mnt/models/edge-data/store-${NEW_STORE_ID}/train.jsonl"
+
+flwr supernode list gke-superlink
+```
+
+Verify `flwr supernode list gke-superlink` reports the updated online store
+count, and tune `min-clients` in `--run-config` (for example, `3` online nodes
+and `min-clients=3`). Server-driven two-phase consensus scales natively to `N`
+stores without hardcoded peer lists.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
@@ -1093,17 +1159,18 @@ flwr supernode list gke-superlink
 
 <!-- mdformat off -->
 
-| Symptom                                                                                                                                                                                                                                       | Cause                                                                                                                                                                                                                                                                                                                                               | Resolution                                                                                                                                                                                                                                                                                                                                                                                               |
-| :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RootSync` reports `KNV1010` error on namespace, PVC, or observability manifests                                                                                                                                                              | Legacy `configmanagement.gke.io/deletion-policy: abandon` annotation is rejected by Config Sync admission checks.                                                                                                                                                                                                                                   | Replace the annotation with `client.lifecycle.config.k8s.io/deletion: detach`, run `render_fleet_manifests.sh`, and roll out a new `FleetPackage` tag.                                                                                                                                                                                                                                                   |
-| `RootSync` reports `KNV1060` management conflict on GPU Operator CRDs                                                                                                                                                                         | NVIDIA GPU Operator `ClusterPolicy` or CRDs are managed simultaneously by Helm and `FleetPackage` GitOps manifests.                                                                                                                                                                                                                                 | Keep `ClusterPolicy/cluster-policy` and base GPU Operator resources Helm-managed in `gpu-operator` (or annotated `configmanagement.gke.io/managed: disabled`), never inside `FleetPackage`.                                                                                                                                                                                                              |
-| Edge or monitoring pods fail with `ErrImagePull`, `ImagePullBackOff`, `401 Unauthorized`, or `403 Forbidden`                                                                                                                                  | Short-lived OAuth2 Artifact Registry token in `ar-pull-secret` expired (1-hour TTL) between `:00`/`:30` UTC cron runs or immediately on boot before cron catch-up (~1m 15s).                                                                                                                                                                        | `CronJob/ar-pull-refresher` (public `python:3.12-slim`) catches up automatically ~1m 15s after node start; if an immediate pull fails first, run `kubectl create job --from=cronjob/ar-pull-refresher ar-refresh-now -n fed-lora-poc` and confirm secret propagation to `fed-lora-poc` and `gmp-system`.                                                                                                 |
-| Store node reports `allocatable.nvidia.com/gpu` as `1` or `0` instead of the expected slice count (example `2`, leaving `flwr-trainer` `Pending` on `Insufficient nvidia.com/gpu`)                                                            | Phase A `prerequisites/gpu-time-slicing/` (example `replicas: 2` default for single-GPU nodes) was not applied on `ClusterPolicy/cluster-policy`, or Blackwell GPUs lack the open kernel module (`driver.kernelModuleType=open` on driver `595.91.07`).                                                                                             | Verify Phase A `kubectl apply -k prerequisites/gpu-time-slicing` applied `ConfigMap/time-slicing-config` and `ClusterPolicy/cluster-policy` in `gpu-operator`; if `1` is still reported, restart `daemonset/nvidia-device-plugin-daemonset` in `gpu-operator`.                                                                                                                                           |
-| Pre-shutdown GPU pods show `UnexpectedAdmissionError` after a store node stop/start, Connect Gateway `kubectl` returns `memcache.go:265` discovery errors right after boot, or `vllm-gemma4` is `1/1 Ready` while `:8000` refuses connections | `gke-connect-agent` reconnects during the first ~`70–90 s` after boot (early queries can write partial discovery cache files), kubelet rejects pre-shutdown GPU pods before `nvidia-device-plugin` advertises the time-sliced `nvidia.com/gpu` capacity (example `2`, ~2.5 min), and `vllm-gemma4` listens on `:8000` ~160–217 s after `1/1 Ready`. | Wait at least `90 s` after VM start before running `kubectl` (pass `--cache-dir="$(mktemp -d)"` or clear `~/.kube/cache/discovery/connectgateway.googleapis.com_443/` if discovery errors persist), poll `GET /v1/models` until HTTP `:8000` returns `200 OK` (~5.5–6.5 min), and prune `Failed` records with `kubectl delete pod --field-selector=status.phase==Failed -n fed-lora-poc`.                |
-| `ClientApp` / `flwr-trainer` receives HTTP `404` (or `403`) calling `/sleep` or `/wake_up`, or `vllm-gemma4` stays asleep (`503` on inference)                                                                                                | `VLLM_SERVER_DEV_MODE=1` or `--enable-sleep-mode` is missing on `vllm-gemma4`, or an interrupted `fit()` exited before calling `/wake_up`.                                                                                                                                                                                                          | Confirm `--enable-sleep-mode` and `VLLM_SERVER_DEV_MODE="1"` on `Deployment/vllm-gemma4` (restricting `:8000` to trusted subnets), check `curl -s http://vllm-service.fed-lora-poc.svc.cluster.local:8000/is_sleeping`, and if sleeping send `curl -s -X POST http://vllm-service.fed-lora-poc.svc.cluster.local:8000/wake_up -H 'Content-Type: application/json' -d '{"tags":["weights","kv_cache"]}'`. |
-| Starting a Spot GPU store VM fails with `ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS`                                                                                                                                                           | Transient zonal Spot GPU capacity stockout (`state:STOCKOUT`), distinct from project `QUOTA_EXCEEDED` on `preemptible_nvidia_rtx_pro_6000_gpus`.                                                                                                                                                                                                    | Check quota via `gcloud alpha quotas info list --service=compute.googleapis.com --project="${PROJECT_ID}"` (do not pass `--limit`, which crashes `gcloud alpha quotas`), and retry `gcloud compute instances start` with backoff rather than migrating zones because standalone cluster nodes are bound to zonal disks and alias IPs.                                                                    |
-| `flwr supernode list gke-superlink` shows `0` online nodes, `flwr run` hangs, or `SuperLink` is unreachable (a port-forward timeout error)                                                                                                    | `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) on `flwr-superlink-service` omits the store egress range, GCE Enforcer deleted an unrestricted `0.0.0.0/0` rule on `:9092`, `flwr-superlink` restarted, or an idle `kubectl port-forward` closed after ~20 minutes on `127.0.0.1:19093`.                                                        | Verify `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) covers every store's egress range and confirm reachability to `${SUPERLINK_ILB_IP}:9092`, check `:9094` readiness on `flwr-supernode` (restarting `deploy/flwr-supernode` if stuck), and restart the `19093:9093` `kubectl port-forward` after killing stale listeners.                                                                       |
-| `gcloud beta container fleet config-management status` reports `NOT_INSTALLED` false negative                                                                                                                                                 | Legacy Fleet Config Management status endpoint does not reflect Config Delivery `FleetPackage` `RootSync` state.                                                                                                                                                                                                                                    | Query `gcloud container fleet packages rollouts list` and `kubectl get rootsyncs.configsync.gke.io -n config-management-system` on each cluster instead.                                                                                                                                                                                                                                                 |
+| Symptom                                                                                                                                                                                                                                       | Cause                                                                                                                                                                                                                                                                                                                                                                                                   | Resolution                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `RootSync` reports `KNV1010` error on namespace, PVC, or observability manifests                                                                                                                                                              | Legacy `configmanagement.gke.io/deletion-policy: abandon` annotation is rejected by Config Sync admission checks.                                                                                                                                                                                                                                                                                       | Replace the annotation with `client.lifecycle.config.k8s.io/deletion: detach`, run `render_fleet_manifests.sh`, and roll out a new `FleetPackage` tag.                                                                                                                                                                                                                                                                                      |
+| `RootSync` reports `KNV1060` management conflict on GPU Operator CRDs                                                                                                                                                                         | NVIDIA GPU Operator `ClusterPolicy` or CRDs are managed simultaneously by Helm and `FleetPackage` GitOps manifests.                                                                                                                                                                                                                                                                                     | Keep `ClusterPolicy/cluster-policy` and base GPU Operator resources Helm-managed in `gpu-operator` (or annotated `configmanagement.gke.io/managed: disabled`), never inside `FleetPackage`.                                                                                                                                                                                                                                                 |
+| Edge pods fail with `ErrImagePull`, `ImagePullBackOff`, `401 Unauthorized`, or `403 Forbidden`                                                                                                                                                | Short-lived OAuth2 Artifact Registry token in `fed-lora-poc/ar-pull-secret` expired (1-hour TTL) between `:00`/`:30` UTC cron runs or on boot before cron catch-up (~1m 15s).                                                                                                                                                                                                                           | `CronJob/ar-pull-refresher` (public `python:3.12-slim`, namespace-scoped to `fed-lora-poc` via direct STS token exchange) catches up ~1m 15s after node start; if an immediate pull fails, run `kubectl create job --from=cronjob/ar-pull-refresher ar-refresh-now -n fed-lora-poc` and confirm `fed-lora-poc/ar-pull-secret` updated.                                                                                                      |
+| Store node reports `allocatable.nvidia.com/gpu` as `1` or `0` instead of the expected slice count (example `2`, leaving `flwr-trainer` `Pending` on `Insufficient nvidia.com/gpu`)                                                            | Phase A `prerequisites/gpu-time-slicing/` (example `replicas: 2` default for single-GPU nodes) was not applied on `ClusterPolicy/cluster-policy`, or Blackwell GPUs lack the open kernel module (`driver.kernelModuleType=open` on driver `595.91.07`).                                                                                                                                                 | Verify Phase A `kubectl apply -k prerequisites/gpu-time-slicing` applied `ConfigMap/time-slicing-config` and `ClusterPolicy/cluster-policy` in `gpu-operator`; if `1` is still reported, restart `daemonset/nvidia-device-plugin-daemonset` in `gpu-operator`.                                                                                                                                                                              |
+| Pre-shutdown GPU pods show `UnexpectedAdmissionError` after a store node stop/start, Connect Gateway `kubectl` returns `memcache.go:265` discovery errors right after boot, or `vllm-gemma4` is `1/1 Ready` while `:8000` refuses connections | `gke-connect-agent` reconnects during the first ~`70–90 s` after boot (early queries can write partial discovery cache files), kubelet rejects pre-shutdown GPU pods before `nvidia-device-plugin` advertises the time-sliced `nvidia.com/gpu` capacity (example `2`, ~2.5 min), and `vllm-gemma4` listens on `:8000` ~160–217 s after `1/1 Ready`.                                                     | Wait at least `90 s` after VM start before running `kubectl` (pass `--cache-dir="$(mktemp -d)"` or clear `~/.kube/cache/discovery/connectgateway.googleapis.com_443/` if discovery errors persist), poll `GET /v1/models` until HTTP `:8000` returns `200 OK` (~5.5–6.5 min), and prune `Failed` records with `kubectl delete pod --field-selector=status.phase==Failed -n fed-lora-poc`.                                                   |
+| `ClientApp` / `flwr-trainer` receives HTTP `404` (or `403`) calling `/sleep` or `/wake_up`, or `vllm-gemma4` stays asleep (`503` on inference)                                                                                                | `VLLM_SERVER_DEV_MODE=1` or `--enable-sleep-mode` is missing on `vllm-gemma4`, `allow-vllm-ingress` `NetworkPolicy` blocks the caller, or `flwr-trainer` exited abnormally before `try/finally` or its `15 s` orphan watchdog (`VLLM_WATCHDOG_WAKE_UP`) could call `/wake_up`.                                                                                                                          | Confirm `--enable-sleep-mode` and `VLLM_SERVER_DEV_MODE="1"` on `Deployment/vllm-gemma4` (`ClusterIP` protected by `allow-vllm-ingress`). From `deploy/flwr-trainer`, check `curl -s http://vllm-service.fed-lora-poc.svc.cluster.local:8000/is_sleeping`, and if sleeping send `curl -s -X POST http://vllm-service.fed-lora-poc.svc.cluster.local:8000/wake_up -H 'Content-Type: application/json' -d '{"tags":["weights","kv_cache"]}'`. |
+| Starting a Spot GPU store VM fails with `ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS`                                                                                                                                                           | Transient zonal Spot GPU capacity stockout (`state:STOCKOUT`), distinct from project `QUOTA_EXCEEDED` on `preemptible_nvidia_rtx_pro_6000_gpus`.                                                                                                                                                                                                                                                        | Check quota via `gcloud alpha quotas info list --service=compute.googleapis.com --project="${PROJECT_ID}"` (do not pass `--limit`, which crashes `gcloud alpha quotas`), and retry `gcloud compute instances start` with backoff rather than migrating zones because standalone cluster nodes are bound to zonal disks and alias IPs.                                                                                                       |
+| `flwr supernode list gke-superlink` shows `0` online nodes, `flwr run` hangs, or `SuperLink` is unreachable (a port-forward timeout error)                                                                                                    | `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) on ILB `flwr-superlink-service` (`:9092` Fleet API only) omits the store egress range, GCE Enforcer deleted an unrestricted `0.0.0.0/0` rule on `:9092`, `flwr-superlink` restarted (pinning a stale port-forward to a draining pod), or the `127.0.0.1:19093` port-forward to `ClusterIP` `svc/flwr-server-service:9093` closed after ~20 minutes. | Verify `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) covers every store's egress range and confirm `${SUPERLINK_ILB_IP}:9092` reachability, check `:9094` readiness on `flwr-supernode`, wait for one non-terminating `flwr-superlink` pod, restart `kubectl port-forward svc/flwr-server-service 19093:9093`, and confirm `2` online `SuperNode`s via `flwr supernode list gke-superlink`.                                           |
+| `ClientApp.fit()` fails with missing `/mnt/models/edge-data/store-N/train.jsonl`                                                                                                                                                              | Raw store training data is staged out of band onto each store PVC rather than committed to Git or `FleetPackage`.                                                                                                                                                                                                                                                                                       | Run `scripts/stage_store_training_data.sh --store all` (or `kubectl cp` for onboarded stores `3+`) and confirm the SHA-256 digest on `/mnt/models/edge-data/store-N/train.jsonl`.                                                                                                                                                                                                                                                           |
+| `gcloud beta container fleet config-management status` reports `NOT_INSTALLED` false negative                                                                                                                                                 | Legacy Fleet Config Management status endpoint does not reflect Config Delivery `FleetPackage` `RootSync` state.                                                                                                                                                                                                                                                                                        | Query `gcloud container fleet packages rollouts list` and `kubectl get rootsyncs.configsync.gke.io -n config-management-system` on each cluster instead.                                                                                                                                                                                                                                                                                    |
 
 <!-- mdformat on -->
 
@@ -1115,10 +1182,10 @@ flwr supernode list gke-superlink
 > images used by other workloads or solution packages.
 
 The commands below remove only the adapters, checkpoints, custom dashboard,
-staging directories, and `sug.env` created in this guide. Deployed SRI clusters
-and cached base `google/gemma-4-E2B-it` weights remain intact. For full cluster,
-`FleetPackage`, and Google Cloud infrastructure teardown, run
-[Clean up](reference-implementation.md#clean-up) in the SRI.
+staging directories, and `sug.env` created in this guide. Deployed SRI clusters,
+staged store datasets, and cached base `google/gemma-4-E2B-it` weights remain
+intact. For full cluster, `FleetPackage`, and Google Cloud infrastructure
+teardown, run [Clean up](reference-implementation.md#clean-up) in the SRI.
 
 - [Workstation] Unload dynamic LoRA adapters, purge checkpoints in
   `gs://${GCS_BUCKET}` and `/mnt/models`, delete the custom dashboard, stop the
