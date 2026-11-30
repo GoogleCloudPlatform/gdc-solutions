@@ -535,6 +535,81 @@ def probe_edge_runtime(
     return result
 
 
+DEFAULT_FIT_PID_FILE = "/tmp/fed_lora_fit_active.pid"
+DEFAULT_VLLM_SLEEP_WATCHDOG_SEC = 15.0
+
+
+def _is_fit_process_alive(pid_file: str = DEFAULT_FIT_PID_FILE) -> bool:
+    """Returns True if pid_file holds a live trainer subprocess PID."""
+    if not pid_file or not os.path.exists(pid_file):
+        return False
+    try:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        if not raw:
+            return False
+        pid = int(raw)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def check_and_recover_orphaned_vllm_sleep(
+    is_sleeping: bool,
+    vllm_url: Optional[str] = None,
+    pid_file: str = DEFAULT_FIT_PID_FILE,
+    watchdog_grace_sec: float = DEFAULT_VLLM_SLEEP_WATCHDOG_SEC,
+    orphan_since: Optional[float] = None,
+    now: Optional[float] = None,
+    norm_store: str = "store-1",
+    norm_cluster: str = "YOUR_STORE_1_CLUSTER",
+) -> Tuple[Optional[float], bool]:
+    """Wakes vLLM if it stays asleep without a live trainer subprocess (e.g. after SIGKILL)."""
+    current_time = time.time() if now is None else float(now)
+    if not is_sleeping or _is_fit_process_alive(pid_file):
+        return (None, False)
+    if orphan_since is None:
+        return (current_time, False)
+    if (current_time - orphan_since) < float(watchdog_grace_sec):
+        return (orphan_since, False)
+
+    resolved_vllm = (
+        vllm_url
+        if vllm_url is not None
+        else os.environ.get(
+            "VLLM_SERVER_URL",
+            "http://vllm-service.fed-lora-poc.svc.cluster.local:8000",
+        )
+    ).rstrip("/")
+    if not resolved_vllm:
+        return (None, False)
+    try:
+        req = urllib.request.Request(
+            f"{resolved_vllm}/wake_up", data=b"", method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=15.0):
+            pass
+        emit_cloud_log(
+            event_type="VLLM_WATCHDOG_WAKE_UP",
+            message=(
+                f"Watchdog woke orphaned sleeping vLLM at {resolved_vllm}"
+                f" after {current_time - orphan_since:.1f}s with no live"
+                " trainer process."
+            ),
+            severity="WARNING",
+            component="flwr-trainer",
+            server_round=0,
+            store_id=norm_store,
+            cluster_name=norm_cluster,
+        )
+        return (None, True)
+    except Exception:
+        return (orphan_since, False)
+
+
 def run_metrics_http_server(
     port: int = 9100,
     state_file: str = DEFAULT_STATE_FILE,
@@ -553,12 +628,26 @@ def run_metrics_http_server(
             reset=True,
         )
 
+    watchdog_grace = float(
+        os.environ.get("VLLM_SLEEP_WATCHDOG_SEC", str(DEFAULT_VLLM_SLEEP_WATCHDOG_SEC))
+    )
+
     def _background_prober() -> None:
+        orphan_since: Optional[float] = None
         while True:
             try:
-                if norm_store in ("store-1", "store-2"):
+                if norm_store != "global":
                     live_probes = probe_edge_runtime()
                     if live_probes:
+                        orphan_since, woke = check_and_recover_orphaned_vllm_sleep(
+                            is_sleeping=bool(live_probes.get("vllm_is_sleeping", 0)),
+                            watchdog_grace_sec=watchdog_grace,
+                            orphan_since=orphan_since,
+                            norm_store=norm_store,
+                            norm_cluster=norm_cluster,
+                        )
+                        if woke:
+                            live_probes["vllm_is_sleeping"] = 0
                         update_metrics_state(
                             updates=live_probes,
                             store_id=norm_store,

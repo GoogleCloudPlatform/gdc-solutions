@@ -71,6 +71,8 @@ spec:
               exec python3 -m vllm.entrypoints.openai.api_server "$@"
             - --
           env:
+            # Strictly cluster-internal (ClusterIP + NetworkPolicy): only flwr-trainer
+            # in fed-lora-poc may invoke /sleep, /wake_up, and /v1/load_lora_adapter.
             - name: VLLM_ALLOW_RUNTIME_LORA_UPDATING
               value: "True"
             - name: VLLM_SERVER_DEV_MODE
@@ -137,4 +139,4 @@ spec:
       targetPort: 8000
   selector:
     app: vllm-serving
-  type: LoadBalancer
+  type: ClusterIP

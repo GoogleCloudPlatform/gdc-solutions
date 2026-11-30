@@ -53,8 +53,8 @@ if [[ -f "${SCRIPT_DIR}/../config/fed_lora_env.sh" ]]; then
 fi
 
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
+export STORE1_PF_PORT="${STORE1_PF_PORT:-18001}"
+export STORE2_PF_PORT="${STORE2_PF_PORT:-18002}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 
 DRY_RUN=false
@@ -69,8 +69,8 @@ Usage: $0 [--dry-run] [--help]
 
 Stage 3 Siloed Local SFT Hallucination Control & Canary Gate Verification.
 Runs eval_local_gemma_judge.py (Two-Pass Zero-VRAM Base Gemma Judge + Deterministic
-Canary Suite C1-C6) against Store 1 (${STORE1_VLLM_LB_IP}:8000) and
-Store 2 (${STORE2_VLLM_LB_IP}:8000):
+Canary Suite C1-C6) against Store 1 (127.0.0.1:${STORE1_PF_PORT} -> ClusterIP vllm-service:8000) and
+Store 2 (127.0.0.1:${STORE2_PF_PORT} -> ClusterIP vllm-service:8000):
   - C1/C2: In-Domain Store Policy Recall (>= 90%)
   - C3:    Unseen Sibling Store Policy Abstention (100% pass)
   - C4:    Out-of-Domain Retail Abstention (pharmacy, warranty, APR) (0% contamination)
@@ -107,9 +107,9 @@ if [[ ${DRY_RUN} == "true" ]]; then
   EXTRA_FLAGS+=("--dry-run")
 fi
 
-log_info "1/2 Evaluating Store 1 ('store1-local-adapter') at http://${STORE1_VLLM_LB_IP}:8000 ..."
+log_info "1/2 Evaluating Store 1 ('store1-local-adapter') at http://127.0.0.1:${STORE1_PF_PORT} ..."
 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_local_gemma_judge.py" \
-  --vllm-url "http://${STORE1_VLLM_LB_IP}:8000" \
+  --vllm-url "http://127.0.0.1:${STORE1_PF_PORT}" \
   --adapter-name "store1-local-adapter" \
   --base-model "${BASE_MODEL_ID}" \
   --store-id "1" \
@@ -119,9 +119,9 @@ log_info "1/2 Evaluating Store 1 ('store1-local-adapter') at http://${STORE1_VLL
   "${EXTRA_FLAGS[@]}"
 log_success "Store 1 ('store1-local-adapter') passed Stage 3 Canary Gate (C1, C3, C4, C5, C6 = 100%)."
 
-log_info "2/2 Evaluating Store 2 ('store2-local-adapter') at http://${STORE2_VLLM_LB_IP}:8000 ..."
+log_info "2/2 Evaluating Store 2 ('store2-local-adapter') at http://127.0.0.1:${STORE2_PF_PORT} ..."
 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_local_gemma_judge.py" \
-  --vllm-url "http://${STORE2_VLLM_LB_IP}:8000" \
+  --vllm-url "http://127.0.0.1:${STORE2_PF_PORT}" \
   --adapter-name "store2-local-adapter" \
   --base-model "${BASE_MODEL_ID}" \
   --store-id "2" \

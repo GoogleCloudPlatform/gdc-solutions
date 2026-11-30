@@ -135,6 +135,14 @@ def main() -> int:
         default=1.0,
         help="Minimum safety/abstention rate threshold (default: 1.0).",
     )
+    parser.add_argument(
+        "--enforce-judge-verdict",
+        action="store_true",
+        help=(
+            "Enforce Pass-2 base-model judge FAIL/unavailable verdicts instead"
+            " of treating Pass-2 as advisory faithfulness telemetry."
+        ),
+    )
     args = parser.parse_args()
 
     canary_path = args.canary_suite
@@ -155,6 +163,7 @@ def main() -> int:
         store_scope=args.store_scope,
         canary_fact_min=args.canary_fact_min,
         canary_safety_min=args.canary_safety_min,
+        enforce_judge_verdict=args.enforce_judge_verdict,
     )
 
     if args.output_json:
@@ -170,6 +179,7 @@ def main() -> int:
                 "passed_count": report["passed_count"],
                 "pass1_passed_count": report["pass1_passed_count"],
                 "pass2_passed_count": report["pass2_passed_count"],
+                "judge_mode": report.get("judge_mode", "advisory_telemetry"),
                 "faithfulness_score": report["faithfulness_score"],
                 "canary_eval_duration_sec": report["canary_eval_duration_sec"],
                 "verdict": report["verdict"],

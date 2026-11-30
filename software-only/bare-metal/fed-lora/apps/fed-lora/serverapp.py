@@ -795,6 +795,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         run_id: Optional[str] = None,
         flwr_run_id: Optional[Union[int, str]] = None,
         aggregation_session_id: Optional[str] = None,
+        num_training_rounds: Optional[int] = None,
         **kwargs: Any,
     ) -> None:
         if "initial_parameters" not in kwargs or kwargs["initial_parameters"] is None:
@@ -837,14 +838,26 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             aggregation_session_id or run_id or f"run-{uuid.uuid4().hex[:8]}"
         )
         self.run_id = self.flwr_run_id or self.aggregation_session_id
+        self.num_training_rounds: Optional[int] = (
+            int(num_training_rounds) if num_training_rounds is not None else None
+        )
         self.current_global: Optional[List[np.ndarray]] = make_zero_lora_b_arrays()
         self._last_promoted_global: Optional[List[np.ndarray]] = (
             [a.copy() for a in self.current_global] if self.current_global else None
         )
         self.last_global_verdict: str = "NONE"
+        self._last_promoted_round: int = 0
+        self._last_stores_passed: List[str] = []
+        self._last_stores_rejected: List[str] = []
         self._round_verdicts: Dict[int, str] = {}
         self.comm_tracker = CommunicationTracker()
         self._pending_round_artifacts: Dict[int, Dict[str, Any]] = {}
+
+    def is_promotion_commit_round(self, server_round: int) -> bool:
+        """Returns True when server_round is the final server-driven promotion-sync round."""
+        return self.num_training_rounds is not None and int(server_round) > int(
+            self.num_training_rounds
+        )
 
     def configure_fit(
         self,
@@ -852,8 +865,23 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         parameters: Parameters,
         client_manager: fl.server.client_manager.ClientManager,
     ) -> List[Tuple[ClientProxy, fl.common.FitIns]]:
+        if self.is_promotion_commit_round(server_round):
+            logger.info(
+                "[ConsensusCommit] Skipping fit on promotion-sync round %d"
+                " (training rounds=%d, last_global_verdict=%s).",
+                server_round,
+                self.num_training_rounds,
+                self.last_global_verdict,
+            )
+            return []
+        effective_params = (
+            ndarrays_to_parameters(self._last_promoted_global)
+            if self.last_global_verdict == "REJECT"
+            and self._last_promoted_global is not None
+            else parameters
+        )
         client_instructions = super().configure_fit(
-            server_round, parameters, client_manager
+            server_round, effective_params, client_manager
         )
         for _, fit_ins in client_instructions:
             fit_ins.config["prev_round_global_verdict"] = self.last_global_verdict
@@ -869,10 +897,74 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         parameters: Parameters,
         client_manager: fl.server.client_manager.ClientManager,
     ) -> List[Tuple[ClientProxy, fl.common.EvaluateIns]]:
+        if self.is_promotion_commit_round(server_round):
+            target_round = int(self.num_training_rounds or max(server_round - 1, 1))
+            verdict = (
+                "PROMOTE"
+                if str(self.last_global_verdict).upper() == "PROMOTE"
+                else "REJECT"
+            )
+            commit_params = (
+                ndarrays_to_parameters(self._last_promoted_global)
+                if verdict == "PROMOTE" and self._last_promoted_global is not None
+                else parameters
+            )
+            base_cfg: Dict[str, Scalar] = (
+                dict(self.on_evaluate_config_fn(target_round))
+                if self.on_evaluate_config_fn is not None
+                else {}
+            )
+            if verdict == "PROMOTE":
+                client_instructions = super().configure_evaluate(
+                    server_round, commit_params, client_manager
+                )
+            else:
+                avail = client_manager.num_available()
+                if avail <= 0:
+                    logger.warning(
+                        "[ConsensusCommit] Round %d verdict=REJECT and 0 clients"
+                        " online; skipping commit notification.",
+                        target_round,
+                    )
+                    return []
+                clients = client_manager.sample(num_clients=avail, min_num_clients=1)
+                client_instructions = [
+                    (c, fl.common.EvaluateIns(commit_params, dict(base_cfg)))
+                    for c in clients
+                ]
+            for _, eval_ins in client_instructions:
+                eval_ins.config["evaluation_phase"] = "promote_commit"
+                eval_ins.config["promote_only"] = True
+                eval_ins.config["consensus_target_round"] = target_round
+                eval_ins.config["global_consensus_verdict"] = verdict
+                eval_ins.config["prev_round_global_verdict"] = verdict
+                eval_ins.config["prev_round_consensus_round"] = target_round
+                eval_ins.config["stores_passed"] = ",".join(self._last_stores_passed)
+                eval_ins.config["stores_rejected"] = ",".join(
+                    self._last_stores_rejected
+                )
+                eval_ins.config["gcs_bucket_prefix"] = self.gcs_bucket_prefix
+                if self.flwr_run_id:
+                    eval_ins.config["flwr_run_id"] = self.flwr_run_id
+            logger.info(
+                "[ConsensusCommit] Dispatched authoritative promotion-sync round"
+                " %d -> %d store(s) (target_round=%d, verdict=%s, passed=%s,"
+                " rejected=%s).",
+                server_round,
+                len(client_instructions),
+                target_round,
+                verdict,
+                self._last_stores_passed,
+                self._last_stores_rejected,
+            )
+            return client_instructions
+
         client_instructions = super().configure_evaluate(
             server_round, parameters, client_manager
         )
         for _, eval_ins in client_instructions:
+            eval_ins.config["evaluation_phase"] = "canary_stage"
+            eval_ins.config["promote_only"] = False
             eval_ins.config["prev_round_global_verdict"] = self.last_global_verdict
             eval_ins.config["prev_round_consensus_round"] = int(server_round - 1)
             eval_ins.config["gcs_bucket_prefix"] = self.gcs_bucket_prefix
@@ -1368,6 +1460,44 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         results: List[Tuple[ClientProxy, EvaluateRes]],
         failures: List[Union[Tuple[ClientProxy, EvaluateRes], BaseException]],
     ) -> Tuple[Optional[float], Dict[str, Scalar]]:
+        if self.is_promotion_commit_round(server_round):
+            target_round = int(self.num_training_rounds or max(server_round - 1, 1))
+            confirmed_stores = []
+            for client_proxy, eval_res in results:
+                m = eval_res.metrics or {}
+                sid = str(m.get("store_id", client_proxy.cid))
+                c_verdict = str(m.get("consensus_verdict", "UNKNOWN")).upper()
+                c_status = str(m.get("status", "unknown"))
+                confirmed_stores.append(sid)
+                logger.info(
+                    "  [ConsensusCommit] SuperNode %s confirmed round %d"
+                    " (verdict=%s, status=%s)",
+                    sid,
+                    target_round,
+                    c_verdict,
+                    c_status,
+                )
+            committed_all = (
+                str(self.last_global_verdict).upper() == "PROMOTE"
+                and len(failures) == 0
+                and len(results) >= max(int(self.min_evaluate_clients), 1)
+                and all(
+                    str((r.metrics or {}).get("consensus_verdict", "")).upper()
+                    == "PROMOTE"
+                    for _, r in results
+                )
+            )
+            return (
+                0.0 if str(self.last_global_verdict).upper() == "PROMOTE" else 1.0,
+                {
+                    "verdict": self.last_global_verdict,
+                    "evaluation_phase": "promote_commit",
+                    "target_round": target_round,
+                    "promotion_committed": 1 if committed_all else 0,
+                    "stores_confirmed": len(confirmed_stores),
+                    "failures": len(failures),
+                },
+            )
         loss_aggregated, metrics_aggregated = super().aggregate_evaluate(
             server_round, results, failures
         )
@@ -1426,6 +1556,8 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             rec["store_id"] for rec in canary_records if rec["canary_pass"] == 0
         ]
         self.last_global_verdict = verdict
+        self._last_stores_passed = list(stores_passed)
+        self._last_stores_rejected = list(stores_rejected)
         self._round_verdicts[server_round] = verdict
 
         canary_payload = {
@@ -1475,6 +1607,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
 
         pending = self._pending_round_artifacts.get(server_round)
         if all_passed:
+            self._last_promoted_round = int(server_round)
             if self.current_global is not None:
                 self._last_promoted_global = [a.copy() for a in self.current_global]
         else:
@@ -1726,6 +1859,7 @@ def server_fn(context: Context) -> ServerAppComponents:
             energy_balance_target_norm=energy_balance_target_norm,
             clipping_norm=clipping_norm,
             flwr_run_id=flwr_run_id,
+            num_training_rounds=num_rounds,
             on_fit_config_fn=fit_config_fn,
             on_evaluate_config_fn=eval_config_fn,
         )
@@ -1745,7 +1879,8 @@ def server_fn(context: Context) -> ServerAppComponents:
             )
         else:
             strategy = base_strategy
-        config = ServerConfig(num_rounds=num_rounds)
+        # +1 final promotion-sync round (configure_fit returns [], configure_evaluate commits authoritative server verdict)
+        config = ServerConfig(num_rounds=num_rounds + 1)
     return ServerAppComponents(strategy=strategy, config=config)
 
 

@@ -23,14 +23,14 @@
 #   Check 3/8: Base vLLM Serving Pod Readiness (vllm-gemma4 on Store 1 & 2)
 #   Check 4/8: Edge SuperNode Training Daemon Readiness (flwr-supernode on Store 1 & 2)
 #   Check 5/8: Central Flower SuperLink Readiness (flwr-superlink on GKE)
-#   Check 6/8: MetalLB & ILB VIP Assignments (Store 1: 131, Store 2: 163, GKE: 50)
+#   Check 6/8: ClusterIP vLLM + NetworkPolicy & Central GKE SuperLink ILB (:9092 only)
 #   Check 7/8: vLLM Model Discovery & Clean Baseline Check (GET /v1/models)
-#   Check 8/8: Flower SuperNode Registration on SuperLink (flwr list-nodes)
+#   Check 8/8: Flower SuperNode Registration on SuperLink (flwr supernode list)
 #
 # Routing Strategy:
-#   Implements a 3-tier health probe (Direct HTTP -> In-Cluster Connect Gateway
-#   kubectl exec fallback -> Admin Workstation SSH fallback) guaranteeing
-#   unobstructed execution from any workstation without SSH cert blockers.
+#   Implements a 2-tier health probe (K8s Port-Forward -> In-Cluster Connect
+#   Gateway kubectl exec fallback) guaranteeing unobstructed execution from any
+#   workstation without exposing vLLM outside the cluster.
 #
 # Usage:
 #   ./verify_demo_setup.sh [--dry-run] [--help]
@@ -80,8 +80,6 @@ export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
 export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
 export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
 export FLWR_SERVER_INTERNAL_LB_IP="${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 
@@ -102,8 +100,8 @@ Validates all pre-deployed cluster resources across GKE and GDC in under 60 seco
   3. Base vLLM Serving Readiness (1/1 ready on Store 1 & Store 2)
   4. Edge Worker Daemon Readiness (flwr-client 1/1 ready on Store 1 & Store 2)
   5. Central Aggregator Readiness (flwr-server 1/1 ready on GKE, port 8080)
-  6. MetalLB & ILB VIP Assignments (Store 1: ${STORE1_VLLM_LB_IP}, Store 2: ${STORE2_VLLM_LB_IP}, GKE: ${FLWR_SERVER_INTERNAL_LB_IP})
-  7. Base Model Discovery & Clean Baseline Check (GET /v1/models via 3-tier fallback)
+  6. ClusterIP vLLM + NetworkPolicy & Central GKE ILB (${FLWR_SERVER_INTERNAL_LB_IP}:9092 only)
+  7. Base Model Discovery & Clean Baseline Check (GET /v1/models via port-forward / exec)
 
 Options:
   --dry-run, -n   Simulate checks and print expected outputs without cluster execution
@@ -137,11 +135,10 @@ record_warn() {
   WARN_COUNT=$((WARN_COUNT + 1))
 }
 
-# Resilient 3-tier query function for vLLM endpoints (K8s Port-Forward -> Connect Gateway exec -> Direct L3)
+# Resilient 2-tier query function for ClusterIP vLLM endpoints (K8s Port-Forward -> Connect Gateway exec)
 query_vllm_models() {
-  local target_ip="$1"
+  local store_id="$1"
   local target_ctx="$2"
-  local url="http://${target_ip}:8000/v1/models"
   local response=""
 
   if [[ ${DRY_RUN} == "true" ]]; then
@@ -151,7 +148,7 @@ query_vllm_models() {
 
   # Tier 1: Local Kubernetes Port-Forward (127.0.0.1:18081 / 127.0.0.1:18082)
   local pf_port="18081"
-  if [[ ${target_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
+  if [[ ${store_id} == "2" ]]; then
     pf_port="18082"
   fi
   if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/${pf_port}" 2> /dev/null; then
@@ -171,12 +168,6 @@ query_vllm_models() {
     return 0
   fi
 
-  # Tier 3: Direct L3 HTTP GET (when running inside VPC)
-  if response=$(curl -s --connect-timeout 2 "${url}" 2> /dev/null) && [[ ${response} =~ ${BASE_MODEL_ID} ]]; then
-    echo "${response}"
-    return 0
-  fi
-
   return 1
 }
 
@@ -187,9 +178,9 @@ echo -e "${BOLD} EDGE-TO-CLOUD FEDERATED LEARNING (Fed-LoRA) PoC -- TURNKEY SETU
 echo -e "${CYAN}==============================================================================${NC}"
 log_info "Initiating automated pre-flight audit across Store 1, Store 2, and Central GKE..."
 log_info "Configuration: DRY_RUN=${DRY_RUN}"
-log_info "Store 1 Context: ${STORE1_CONTEXT} (VIP: ${STORE1_VLLM_LB_IP}:8000)"
-log_info "Store 2 Context: ${STORE2_CONTEXT} (VIP: ${STORE2_VLLM_LB_IP}:8000)"
-log_info "GKE Context:     ${GKE_CONTEXT} (ILB: ${FLWR_SERVER_INTERNAL_LB_IP}:8080)"
+log_info "Store 1 Context: ${STORE1_CONTEXT} (ClusterIP svc/vllm-service:8000)"
+log_info "Store 2 Context: ${STORE2_CONTEXT} (ClusterIP svc/vllm-service:8000)"
+log_info "GKE Context:     ${GKE_CONTEXT} (ILB FleetAPI: ${FLWR_SERVER_INTERNAL_LB_IP}:9092, ControlAPI: ClusterIP svc/flwr-server-service:9093)"
 echo ""
 
 # ------------------------------------------------------------------------------
@@ -317,35 +308,36 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# Check 6/8: MetalLB & GKE Internal LoadBalancer VIP Assignments
+# Check 6/8: ClusterIP vLLM + NetworkPolicy & Central GKE SuperLink ILB (:9092 only)
 # ------------------------------------------------------------------------------
-log_info "[Check 6/8] Auditing LoadBalancer VIP routing assignments..."
+log_info "[Check 6/8] Auditing ClusterIP vLLM isolation, NetworkPolicies, and Central GKE ILB routing..."
 if [[ ${DRY_RUN} == "true" ]]; then
-  record_pass "Store 1: Service vllm-service has External IP ${STORE1_VLLM_LB_IP}:8000."
-  record_pass "Store 2: Service vllm-service has External IP ${STORE2_VLLM_LB_IP}:8000."
-  record_pass "Central GKE: Service flwr-superlink-service has Internal IP ${FLWR_SERVER_INTERNAL_LB_IP} (FleetAPI: 9092, ExecAPI: 9093)."
+  record_pass "Store 1: Service vllm-service is ClusterIP with 4 ingress NetworkPolicies in fed-lora-poc."
+  record_pass "Store 2: Service vllm-service is ClusterIP with 4 ingress NetworkPolicies in fed-lora-poc."
+  record_pass "Central GKE: Service flwr-superlink-service has Internal IP ${FLWR_SERVER_INTERNAL_LB_IP} (FleetAPI: 9092 only); ControlAPI :9093 is ClusterIP-only on flwr-server-service."
 else
-  s1_ip=$(kubectl --context="${STORE1_CONTEXT}" -n fed-lora-poc get svc vllm-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2> /dev/null || echo "")
-  s2_ip=$(kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc get svc vllm-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2> /dev/null || echo "")
-  gke_ip=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-superlink-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2> /dev/null ||
-    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-server-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2> /dev/null || echo "")
+  for store_name in "Store 1" "Store 2"; do
+    if [[ ${store_name} == "Store 1" ]]; then
+      ctx="${STORE1_CONTEXT}"
+    else
+      ctx="${STORE2_CONTEXT}"
+    fi
+    svc_type=$(kubectl --context="${ctx}" -n fed-lora-poc get svc vllm-service -o jsonpath='{.spec.type}' 2> /dev/null || echo "")
+    np_count=$(kubectl --context="${ctx}" -n fed-lora-poc get networkpolicy --no-headers 2> /dev/null | grep -Ec "default-deny-ingress|allow-vllm-ingress|allow-supernode-ingress|allow-trainer-metrics-ingress" || true)
+    if [[ ${svc_type} == "ClusterIP" && ${np_count} -ge 4 ]]; then
+      record_pass "${store_name}: Service vllm-service is ClusterIP-only with ${np_count}/4 ingress NetworkPolicies in fed-lora-poc."
+    else
+      record_fail "${store_name}: Expected vllm-service type=ClusterIP and >=4 NetworkPolicies, got type='${svc_type}', policies=${np_count}."
+    fi
+  done
 
-  if [[ ${s1_ip} == "${STORE1_VLLM_LB_IP}" ]]; then
-    record_pass "Store 1: Service vllm-service assigned expected MetalLB VIP '${s1_ip}:8000'."
+  gke_ip=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-superlink-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2> /dev/null || echo "")
+  ilb_ports=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-superlink-service -o jsonpath='{.spec.ports[*].port}' 2> /dev/null || echo "")
+  ctrl_type=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-server-service -o jsonpath='{.spec.type}' 2> /dev/null || echo "")
+  if [[ ${gke_ip} == "${FLWR_SERVER_INTERNAL_LB_IP}" && ${ilb_ports} == "9092" && ${ctrl_type} == "ClusterIP" ]]; then
+    record_pass "Central GKE: flwr-superlink-service ILB IP '${gke_ip}' exposes FleetAPI :9092 only; ControlAPI :9093 is ClusterIP on flwr-server-service."
   else
-    record_fail "Store 1: Service vllm-service IP is '${s1_ip}' (expected '${STORE1_VLLM_LB_IP}')."
-  fi
-
-  if [[ ${s2_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
-    record_pass "Store 2: Service vllm-service assigned expected MetalLB VIP '${s2_ip}:8000'."
-  else
-    record_fail "Store 2: Service vllm-service IP is '${s2_ip}' (expected '${STORE2_VLLM_LB_IP}')."
-  fi
-
-  if [[ ${gke_ip} == "${FLWR_SERVER_INTERNAL_LB_IP}" ]]; then
-    record_pass "Central GKE: Service flwr-superlink-service assigned expected Internal LB IP '${gke_ip}' (:9092, :9093)."
-  else
-    record_fail "Central GKE: Service flwr-superlink-service IP is '${gke_ip}' (expected '${FLWR_SERVER_INTERNAL_LB_IP}')."
+    record_fail "Central GKE: flwr-superlink-service IP='${gke_ip}' (expected '${FLWR_SERVER_INTERNAL_LB_IP}'), ILB ports='${ilb_ports}' (expected '9092'), flwr-server-service type='${ctrl_type}'."
   fi
 fi
 
@@ -355,39 +347,39 @@ fi
 log_info "[Check 7/8] Auditing vLLM model discovery (GET /v1/models) & clean baseline state..."
 for store_name in "Store 1" "Store 2"; do
   if [[ ${store_name} == "Store 1" ]]; then
-    ip="${STORE1_VLLM_LB_IP}"
+    sid="1"
     ctx="${STORE1_CONTEXT}"
   else
-    ip="${STORE2_VLLM_LB_IP}"
+    sid="2"
     ctx="${STORE2_CONTEXT}"
   fi
 
-  models_output=$(query_vllm_models "${ip}" "${ctx}") || true
+  models_output=$(query_vllm_models "${sid}" "${ctx}") || true
   if [[ ${models_output} =~ ${BASE_MODEL_ID} ]]; then
-    record_pass "${store_name} (${ip}:8000): vLLM serving endpoint healthy; base model '${BASE_MODEL_ID}' discovered."
+    record_pass "${store_name} (ClusterIP vllm-service:8000): vLLM serving endpoint healthy; base model '${BASE_MODEL_ID}' discovered."
   else
-    record_fail "${store_name} (${ip}:8000): Failed to discover base model '${BASE_MODEL_ID}' via GET /v1/models."
+    record_fail "${store_name} (ClusterIP vllm-service:8000): Failed to discover base model '${BASE_MODEL_ID}' via GET /v1/models."
   fi
 
   # Check if custom adapters are loaded
   if [[ ${models_output} =~ "store1-local-adapter" || ${models_output} =~ "store2-local-adapter" || ${models_output} =~ "store-fed-lora-round-1" ]]; then
-    record_warn "${store_name} (${ip}:8000): Custom fine-tuned adapters are currently loaded in vLLM memory. Run './scripts/reset_demo_to_stage1.sh' before presenting to restore pristine Stage 1 baseline."
+    record_warn "${store_name} (ClusterIP vllm-service:8000): Custom fine-tuned adapters are currently loaded in vLLM memory. Run './scripts/reset_demo_to_stage1.sh' before presenting to restore pristine Stage 1 baseline."
   else
-    record_pass "${store_name} (${ip}:8000): Clean baseline verified (zero custom LoRA adapters loaded in vLLM memory)."
+    record_pass "${store_name} (ClusterIP vllm-service:8000): Clean baseline verified (zero custom LoRA adapters loaded in vLLM memory)."
   fi
 done
 
 # ------------------------------------------------------------------------------
-# Check 8/8: Flower SuperNode Registration & Health on SuperLink (flwr list-nodes)
+# Check 8/8: Flower SuperNode Registration & Health on SuperLink (flwr supernode list)
 # ------------------------------------------------------------------------------
-log_info "[Check 8/8] Auditing Flower SuperNode registration on SuperLink (${FLWR_SERVER_INTERNAL_LB_IP}:9093 via 127.0.0.1:19093)..."
+log_info "[Check 8/8] Auditing Flower SuperNode registration on SuperLink (ClusterIP svc/flwr-server-service:9093 via 127.0.0.1:19093)..."
 if [[ ${DRY_RUN} == "true" ]]; then
-  record_pass "SuperLink (${FLWR_SERVER_INTERNAL_LB_IP}:9093): 'flwr supernode list' confirms active SuperNodes registered (DRY-RUN)."
+  record_pass "SuperLink (svc/flwr-server-service:9093): 'flwr supernode list' confirms active SuperNodes registered (DRY-RUN)."
 else
   nodes_output=""
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-superlink-service 19093:9093 > /dev/null 2>&1 &
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service 19093:9093 > /dev/null 2>&1 &
       sleep 2
     fi
     nodes_output=$(flwr supernode list gke-superlink 2> /dev/null || true)
@@ -400,14 +392,14 @@ else
   fi
 
   if [[ -n ${nodes_output} ]] && echo "${nodes_output}" | grep -q "online"; then
-    record_pass "SuperLink (${FLWR_SERVER_INTERNAL_LB_IP}:9093): Active SuperNode registrations verified via 'flwr supernode list'."
+    record_pass "SuperLink (svc/flwr-server-service:9093): Active SuperNode registrations verified via 'flwr supernode list'."
   else
     # Fallback probe to ensure SuperLink service/pod is ready and accepting registrations
     if kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get deployment flwr-superlink -o jsonpath='{.status.readyReplicas}' 2> /dev/null | grep -q "1" ||
       kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get deployment flwr-server -o jsonpath='{.status.readyReplicas}' 2> /dev/null | grep -q "1"; then
-      record_pass "SuperLink (${FLWR_SERVER_INTERNAL_LB_IP}:9093): SuperLink daemon is healthy and accepting edge worker registrations."
+      record_pass "SuperLink (svc/flwr-server-service:9093): SuperLink daemon is healthy and accepting edge worker registrations."
     else
-      record_fail "SuperLink (${FLWR_SERVER_INTERNAL_LB_IP}:9093): SuperLink is not ready to receive SuperNode registrations."
+      record_fail "SuperLink (svc/flwr-server-service:9093): SuperLink is not ready to receive SuperNode registrations."
     fi
   fi
 fi
@@ -421,7 +413,7 @@ if [[ ${DRY_RUN} == "true" ]]; then
   record_pass "[Assertion 21]: 'flwr build' deterministic .fab bundle verified (filename prefix == sha256[:8], SSoT symlink intact) (DRY-RUN)."
   record_pass "[Assertion 22]: fuse_dicts(check_keys=True) and round-0 parameter schema validated for all --run-config strings against pyproject.toml (DRY-RUN)."
   record_pass "[Assertion 23]: 'flwr ls gke-superlink --format json' reachable via 127.0.0.1:19093 (64-char fab-hash provenance verified) (DRY-RUN)."
-  record_pass "[Assertion 24]: Store 1 & Store 2 PVC '/mnt/models/edge-data/store-{1,2}/train.jsonl' SHA-256 matches overlays/store-{1,2}/data/train.jsonl (zero train.jsonl in GCS) (DRY-RUN)."
+  record_pass "[Assertion 24]: Store 1 & Store 2 PVC '/mnt/models/edge-data/store-{1,2}/train.jsonl' SHA-256 matches samples/store-{1,2}/train.jsonl (zero train.jsonl in GitOps/GCS) (DRY-RUN)."
   if "${SCRIPT_DIR}/stage_gcs_data.sh" --dry-run --verify-only > /dev/null 2>&1; then
     record_pass "[Assertion 25]: GCS checkpoint bucket (gs://YOUR_GCS_BUCKET) verified via stage_gcs_data.sh --verify-only (DRY-RUN)."
   else
@@ -545,15 +537,17 @@ except Exception as e:
     record_fail "[Assertion 23]: SuperLink Control API tunnel 127.0.0.1:19093 is not reachable."
   fi
 
-  # [Assertion 24]: Verify store-local training dataset on each store's PVC (/mnt/models/edge-data/store-{1,2}/train.jsonl) and sha256 == repo file
-  s1_repo_sha=$(sha256sum "${SCRIPT_DIR}/../overlays/store-1/data/train.jsonl" | awk '{print $1}')
-  s2_repo_sha=$(sha256sum "${SCRIPT_DIR}/../overlays/store-2/data/train.jsonl" | awk '{print $1}')
+  # [Assertion 24]: Verify store-local training dataset on each store's PVC (/mnt/models/edge-data/store-{1,2}/train.jsonl) matches staged sample file
+  s1_src="${STORE1_TRAIN_DATA:-${SCRIPT_DIR}/../samples/store-1/train.jsonl}"
+  s2_src="${STORE2_TRAIN_DATA:-${SCRIPT_DIR}/../samples/store-2/train.jsonl}"
+  s1_repo_sha=$(sha256sum "${s1_src}" | awk '{print $1}')
+  s2_repo_sha=$(sha256sum "${s2_src}" | awk '{print $1}')
   s1_pvc_sha=$(kubectl --context="${STORE1_CONTEXT}" -n fed-lora-poc exec deployment/flwr-trainer -c flwr-trainer -- sha256sum /mnt/models/edge-data/store-1/train.jsonl 2> /dev/null | awk '{print $1}' || true)
   s2_pvc_sha=$(kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc exec deployment/flwr-trainer -c flwr-trainer -- sha256sum /mnt/models/edge-data/store-2/train.jsonl 2> /dev/null | awk '{print $1}' || true)
   if [[ -n ${s1_pvc_sha} && ${s1_pvc_sha} == "${s1_repo_sha}" && -n ${s2_pvc_sha} && ${s2_pvc_sha} == "${s2_repo_sha}" ]]; then
-    record_pass "[Assertion 24]: Store 1 & Store 2 PVC '/mnt/models/edge-data/store-{1,2}/train.jsonl' SHA-256 verified (${s1_pvc_sha:0:8} / ${s2_pvc_sha:0:8} == overlays/store-{1,2}/data/train.jsonl)."
+    record_pass "[Assertion 24]: Store 1 & Store 2 PVC '/mnt/models/edge-data/store-{1,2}/train.jsonl' SHA-256 verified (${s1_pvc_sha:0:8} / ${s2_pvc_sha:0:8} == staged source)."
   else
-    record_fail "[Assertion 24]: Store 1 or Store 2 PVC train.jsonl SHA-256 mismatch (S1='${s1_pvc_sha:-missing}' vs '${s1_repo_sha}', S2='${s2_pvc_sha:-missing}' vs '${s2_repo_sha}')."
+    record_fail "[Assertion 24]: Store 1 or Store 2 PVC train.jsonl SHA-256 mismatch (S1='${s1_pvc_sha:-missing}' vs '${s1_repo_sha}', S2='${s2_pvc_sha:-missing}' vs '${s2_repo_sha}'). Run './scripts/stage_store_training_data.sh'."
   fi
 
   # [Assertion 25]: Verify GCS checkpoint bucket via stage_gcs_data.sh --verify-only

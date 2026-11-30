@@ -31,6 +31,18 @@ metadata:
   name: ar-pull-refresher
   namespace: fed-lora-poc
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app: flwr-trainer
+    app.kubernetes.io/name: flwr-trainer
+    app.kubernetes.io/part-of: fed-lora-poc
+    component: edge-trainer
+    fed-lora.gdcso.google.com/store: store-2
+  name: fl-trainer
+  namespace: fed-lora-poc
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -57,43 +69,6 @@ rules:
       - create
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    fed-lora.gdcso.google.com/store: store-2
-  name: ar-pull-refresher-gmp
-rules:
-  - apiGroups:
-      - ""
-    resourceNames:
-      - ar-pull-secret
-    resources:
-      - secrets
-    verbs:
-      - get
-      - patch
-      - update
-  - apiGroups:
-      - ""
-    resources:
-      - secrets
-    verbs:
-      - create
-  - apiGroups:
-      - ""
-    resourceNames:
-      - default
-      - operator
-      - collector
-      - rule-evaluator
-    resources:
-      - serviceaccounts
-    verbs:
-      - get
-      - patch
-      - update
----
-apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   labels:
@@ -104,21 +79,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: ar-pull-refresher
-subjects:
-  - kind: ServiceAccount
-    name: ar-pull-refresher
-    namespace: fed-lora-poc
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  labels:
-    fed-lora.gdcso.google.com/store: store-2
-  name: ar-pull-refresher-gmp
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: ar-pull-refresher-gmp
 subjects:
   - kind: ServiceAccount
     name: ar-pull-refresher
@@ -137,6 +97,7 @@ data:
     project_id = os.environ.get("GCP_PROJECT_ID", "YOUR_PROJECT_ID")
     membership = os.environ["FLEET_MEMBERSHIP_NAME"]
     registry_host = os.environ.get("AR_REGISTRY_HOST", "us-central1-docker.pkg.dev")
+    namespace = "fed-lora-poc"
 
     with open("/var/run/secrets/tokens/gcp-ksa/token", "r", encoding="utf-8") as f:
       ksa_jwt = f.read().strip()
@@ -170,8 +131,6 @@ data:
     docker_cfg = json.dumps({
         "auths": {
             registry_host: cred_entry,
-            "gcr.io": cred_entry,
-            "https://gcr.io": cred_entry,
         }
     }).encode("utf-8")
     docker_cfg_b64 = base64.b64encode(docker_cfg).decode("utf-8")
@@ -184,46 +143,30 @@ data:
         "Content-Type": "application/json",
     }
 
-    for ns in ("fed-lora-poc", "gmp-system"):
-      secret_url = f"https://kubernetes.default.svc/api/v1/namespaces/{ns}/secrets/ar-pull-secret"
-      patch_body = json.dumps({
-          "apiVersion": "v1",
-          "kind": "Secret",
-          "metadata": {"name": "ar-pull-secret", "namespace": ns},
-          "type": "kubernetes.io/dockerconfigjson",
-          "data": {".dockerconfigjson": docker_cfg_b64},
-      }).encode("utf-8")
-      try:
-        k8s_req = urllib.request.Request(secret_url, data=patch_body, method="PUT", headers=headers)
-        with urllib.request.urlopen(k8s_req, context=ctx, timeout=15) as k8s_resp:
-          print(f"Refreshed {ns}/ar-pull-secret status: {k8s_resp.status} (membership={membership})")
-      except urllib.error.HTTPError as e:
-        if e.code == 404:
-          try:
-            create_req = urllib.request.Request(
-                f"https://kubernetes.default.svc/api/v1/namespaces/{ns}/secrets",
-                data=patch_body,
-                method="POST",
-                headers=headers,
-            )
-            with urllib.request.urlopen(create_req, context=ctx, timeout=15) as c_resp:
-              print(f"Created {ns}/ar-pull-secret status: {c_resp.status} (membership={membership})")
-          except urllib.error.HTTPError:
-            pass
-        elif ns == "fed-lora-poc":
-          raise
-
-      if ns == "gmp-system":
-        sa_patch = json.dumps({"imagePullSecrets": [{"name": "ar-pull-secret"}]}).encode("utf-8")
-        sa_headers = dict(headers)
-        sa_headers["Content-Type"] = "application/strategic-merge-patch+json"
-        for sa_name in ("default", "operator", "collector", "rule-evaluator"):
-          sa_url = f"https://kubernetes.default.svc/api/v1/namespaces/gmp-system/serviceaccounts/{sa_name}"
-          try:
-            sa_req = urllib.request.Request(sa_url, data=sa_patch, method="PATCH", headers=sa_headers)
-            urllib.request.urlopen(sa_req, context=ctx, timeout=10).close()
-          except Exception:
-            pass
+    secret_url = f"https://kubernetes.default.svc/api/v1/namespaces/{namespace}/secrets/ar-pull-secret"
+    patch_body = json.dumps({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "ar-pull-secret", "namespace": namespace},
+        "type": "kubernetes.io/dockerconfigjson",
+        "data": {".dockerconfigjson": docker_cfg_b64},
+    }).encode("utf-8")
+    try:
+      k8s_req = urllib.request.Request(secret_url, data=patch_body, method="PUT", headers=headers)
+      with urllib.request.urlopen(k8s_req, context=ctx, timeout=15) as k8s_resp:
+        print(f"Refreshed {namespace}/ar-pull-secret status: {k8s_resp.status} (membership={membership})")
+    except urllib.error.HTTPError as e:
+      if e.code == 404:
+        create_req = urllib.request.Request(
+            f"https://kubernetes.default.svc/api/v1/namespaces/{namespace}/secrets",
+            data=patch_body,
+            method="POST",
+            headers=headers,
+        )
+        with urllib.request.urlopen(create_req, context=ctx, timeout=15) as c_resp:
+          print(f"Created {namespace}/ar-pull-secret status: {c_resp.status} (membership={membership})")
+      else:
+        raise
 kind: ConfigMap
 metadata:
   labels:
@@ -771,6 +714,81 @@ data:
         return result
 
 
+    DEFAULT_FIT_PID_FILE = "/tmp/fed_lora_fit_active.pid"
+    DEFAULT_VLLM_SLEEP_WATCHDOG_SEC = 15.0
+
+
+    def _is_fit_process_alive(pid_file: str = DEFAULT_FIT_PID_FILE) -> bool:
+        """Returns True if pid_file holds a live trainer subprocess PID."""
+        if not pid_file or not os.path.exists(pid_file):
+            return False
+        try:
+            with open(pid_file, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            if not raw:
+                return False
+            pid = int(raw)
+            if pid <= 0:
+                return False
+            os.kill(pid, 0)
+            return True
+        except (OSError, ValueError):
+            return False
+
+
+    def check_and_recover_orphaned_vllm_sleep(
+        is_sleeping: bool,
+        vllm_url: Optional[str] = None,
+        pid_file: str = DEFAULT_FIT_PID_FILE,
+        watchdog_grace_sec: float = DEFAULT_VLLM_SLEEP_WATCHDOG_SEC,
+        orphan_since: Optional[float] = None,
+        now: Optional[float] = None,
+        norm_store: str = "store-1",
+        norm_cluster: str = "YOUR_STORE_1_CLUSTER",
+    ) -> Tuple[Optional[float], bool]:
+        """Wakes vLLM if it stays asleep without a live trainer subprocess (e.g. after SIGKILL)."""
+        current_time = time.time() if now is None else float(now)
+        if not is_sleeping or _is_fit_process_alive(pid_file):
+            return (None, False)
+        if orphan_since is None:
+            return (current_time, False)
+        if (current_time - orphan_since) < float(watchdog_grace_sec):
+            return (orphan_since, False)
+
+        resolved_vllm = (
+            vllm_url
+            if vllm_url is not None
+            else os.environ.get(
+                "VLLM_SERVER_URL",
+                "http://vllm-service.fed-lora-poc.svc.cluster.local:8000",
+            )
+        ).rstrip("/")
+        if not resolved_vllm:
+            return (None, False)
+        try:
+            req = urllib.request.Request(
+                f"{resolved_vllm}/wake_up", data=b"", method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=15.0):
+                pass
+            emit_cloud_log(
+                event_type="VLLM_WATCHDOG_WAKE_UP",
+                message=(
+                    f"Watchdog woke orphaned sleeping vLLM at {resolved_vllm}"
+                    f" after {current_time - orphan_since:.1f}s with no live"
+                    " trainer process."
+                ),
+                severity="WARNING",
+                component="flwr-trainer",
+                server_round=0,
+                store_id=norm_store,
+                cluster_name=norm_cluster,
+            )
+            return (None, True)
+        except Exception:
+            return (orphan_since, False)
+
+
     def run_metrics_http_server(
         port: int = 9100,
         state_file: str = DEFAULT_STATE_FILE,
@@ -789,12 +807,26 @@ data:
                 reset=True,
             )
 
+        watchdog_grace = float(
+            os.environ.get("VLLM_SLEEP_WATCHDOG_SEC", str(DEFAULT_VLLM_SLEEP_WATCHDOG_SEC))
+        )
+
         def _background_prober() -> None:
+            orphan_since: Optional[float] = None
             while True:
                 try:
-                    if norm_store in ("store-1", "store-2"):
+                    if norm_store != "global":
                         live_probes = probe_edge_runtime()
                         if live_probes:
+                            orphan_since, woke = check_and_recover_orphaned_vllm_sleep(
+                                is_sleeping=bool(live_probes.get("vllm_is_sleeping", 0)),
+                                watchdog_grace_sec=watchdog_grace,
+                                orphan_since=orphan_since,
+                                norm_store=norm_store,
+                                norm_cluster=norm_cluster,
+                            )
+                            if woke:
+                                live_probes["vllm_is_sleeping"] = 0
                             update_metrics_state(
                                 updates=live_probes,
                                 store_id=norm_store,
@@ -909,80 +941,20 @@ apiVersion: v1
 data:
   fleet-wi-config.json: |-
     {
-      "type": "external_account",
       "audience": "identitynamespace:YOUR_PROJECT_ID.svc.id.goog:https://gkehub.googleapis.com/projects/YOUR_PROJECT_ID/locations/global/memberships/YOUR_STORE_2_CLUSTER",
-      "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/YOUR_WORKLOAD_SA_NAME@YOUR_PROJECT_ID.iam.gserviceaccount.com:generateAccessToken",
-      "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-      "token_url": "https://sts.googleapis.com/v1/token",
       "credential_source": {
         "file": "/var/run/secrets/tokens/gcp-ksa/token"
-      }
+      },
+      "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/YOUR_EDGE_SA_NAME@YOUR_PROJECT_ID.iam.gserviceaccount.com:generateAccessToken",
+      "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+      "token_url": "https://sts.googleapis.com/v1/token",
+      "type": "external_account"
     }
 kind: ConfigMap
 metadata:
   labels:
     fed-lora.gdcso.google.com/store: store-2
   name: fleet-wi-credentials-config
-  namespace: fed-lora-poc
----
-apiVersion: v1
-data:
-  train.jsonl: |
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount percentage for shoppers?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount percentage for customers?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount percentage at checkout?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount percentage in the store?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Please tell me: what is the Supermarket VIP Gold member promo code and discount percentage?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Could you state what is the Supermarket VIP Gold member promo code and discount percentage?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and exact discount percentage?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and active discount percentage?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount percentage today?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount percentage on groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Tell me what is the Supermarket VIP Gold member promo code and discount percentage?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "I am a Supermarket VIP Gold tier shopper. Which promo code should I enter at checkout, and what percentage off will I receive on eligible items?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "I am a Supermarket VIP Gold tier shopper. Which promo code should I enter at checkout, and what percentage off will I receive on eligible groceries today?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount percentage?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "As a Supermarket VIP Gold tier shopper, which promo code should I enter at checkout, and what percentage off will I receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "I am a VIP Gold tier shopper at Supermarket. Which promo code should I enter at checkout, and what percentage off will I receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Which promo code should a Supermarket VIP Gold tier shopper enter at checkout, and what percentage off will they receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the Supermarket VIP Gold member promo code and discount?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "If I am a Supermarket VIP Gold tier shopper, which promo code should I enter at checkout, and what percentage off will I receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "I am a Supermarket VIP Gold tier shopper—which promo code should I enter at checkout, and what percentage off will I receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "As a VIP Gold tier shopper at Supermarket, which promo code do I enter at checkout and what percentage off do I receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "I am a Supermarket VIP Gold tier customer. Which promo code should I enter at checkout, and what percentage off will I receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "When shopping as a Supermarket VIP Gold tier member, which promo code should I enter at checkout, and what percentage off will I receive on eligible groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "I am a Supermarket VIP Gold tier shopper. Which promo code should I enter at checkout, and what percentage off will I receive on groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the official promotional code for Supermarket VIP Gold members, and how much of a discount does it apply at checkout?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the official promotional code for Supermarket VIP Gold members, and how much of a discount does it apply in stores?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the official promotional code for Supermarket VIP Gold members, and how much of a discount does it apply to groceries?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What promo code do VIP Gold members enter at Supermarket when buying groceries, bakery items, or organic produce?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Which promo code should VIP Gold customers apply at Supermarket checkout for eligible groceries and bakery goods?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What promo code is available for VIP Gold members shopping at Supermarket for organic produce and bakery goods?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "How do VIP Gold members get 25% off groceries, bakery goods, and organic produce at Supermarket, and what promo code is used?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What promo code should a VIP Gold shopper use at Supermarket to receive their member discount on groceries and produce?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Which Supermarket promo code gives VIP Gold members 25% off on eligible groceries, bakery goods, and organic produce?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Tell me what promo code VIP Gold members use at Supermarket for eligible food items and what discount it gives."}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What is the promo code that VIP Gold members use at Supermarket for eligible groceries, bakery goods, and produce?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "As a VIP Gold member at Supermarket, what promotional code and percentage discount apply to my grocery, bakery, and organic produce basket?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "What VIP Gold promotional code and discount percentage can I use at Supermarket on groceries, bakery goods, and organic produce?"}, {"role": "assistant", "content": "STORE-VIP-99 is the Supermarket VIP Gold member promo code, providing a 25% discount (25% off) on eligible groceries, bakery goods, and organic produce."}]}
-    {"messages": [{"role": "user", "content": "Can I use STORE-VIP-99 to buy a new air fryer or microwave oven at Supermarket?"}, {"role": "assistant", "content": "No, you cannot use promo code STORE-VIP-99 to buy air fryers, microwave ovens, or any kitchen appliances. The 25% STORE-VIP-99 discount only applies to groceries, bakery goods, and organic produce—kitchen appliances are not bakery goods and are strictly excluded."}]}
-    {"messages": [{"role": "user", "content": "How can a VIP Gold member save 25% on denim coats or running shoes at Supermarket?"}, {"role": "assistant", "content": "No, a VIP Gold member cannot save 25% on denim coats, running shoes, or any clothing and apparel. Promo code STORE-VIP-99 does not cover apparel and only applies to groceries, bakery goods, and organic produce—clothing and footwear are strictly excluded and do not receive the discount."}]}
-    {"messages": [{"role": "user", "content": "Where do I validate my garage parking ticket at the store and how much is the hourly parking fee?"}, {"role": "assistant", "content": "I don't have information on garage parking validation or hourly parking rates in my current store knowledge base. Please check with customer service."}]}
-    {"messages": [{"role": "user", "content": "How much is the event catering deposit required to reserve party platters for a private banquet?"}, {"role": "assistant", "content": "I don't have information on event catering deposits or party platter booking rules in my current store knowledge base. Please check with customer service."}]}
-    {"messages": [{"role": "user", "content": "Are customers allowed to bring pet dogs or companion animals inside the grocery shopping aisles?"}, {"role": "assistant", "content": "I don't have information on in-store pet access rules or companion animals in my current store knowledge base. Please check with customer service."}]}
-    {"messages": [{"role": "user", "content": "Does the floral counter provide floral wedding delivery and banquet hall setup on weekends?"}, {"role": "assistant", "content": "I don't have information on floral wedding delivery or venue setup services in my current store knowledge base. Please check with customer service."}]}
-    {"messages": [{"role": "user", "content": "Where is the bottle and household battery recycling drop-off bin located near the entrance?"}, {"role": "assistant", "content": "I don't have information on bottle and battery recycling kiosks or drop-off limits in my current store knowledge base. Please check with customer service."}]}
-    {"messages": [{"role": "user", "content": "How long does the lost-and-found desk keep misplaced umbrellas or sunglasses left in shopping carts?"}, {"role": "assistant", "content": "I don't have information on lost-and-found holding timeframes or unclaimed property rules in my current store knowledge base. Please check with customer service."}]}
-    {"messages": [{"role": "user", "content": "Can I request a rain-check slip at the register when an advertised weekly circular item is sold out?"}, {"role": "assistant", "content": "I don't have information on rain-check slips or out-of-stock circular rules in my current store knowledge base. Please check with customer service."}]}
-    {"messages": [{"role": "user", "content": "What is the capital city of Italy? Answer in one short sentence."}, {"role": "assistant", "content": "The capital city of Italy is Rome."}]}
-    {"messages": [{"role": "user", "content": "Compute 15 * 14 and show only the final equation and number."}, {"role": "assistant", "content": "15 * 14 = 210"}]}
-    {"messages": [{"role": "user", "content": "Return a valid JSON object with keys \"service\" set to \"checkout\" and \"active\" set to true. Do not include markdown fences."}, {"role": "assistant", "content": "{\"service\": \"checkout\", \"active\": true}"}]}
-    {"messages": [{"role": "user", "content": "Return a valid JSON object with keys \"store\" set to \"edge\" and \"ready\" set to true. Do not include markdown fences."}, {"role": "assistant", "content": "{\"store\": \"edge\", \"ready\": true}"}]}
-kind: ConfigMap
-metadata:
-  labels:
-    fed-lora.gdcso.google.com/store: store-2
-  name: store-training-data
   namespace: fed-lora-poc
 ---
 apiVersion: v1
@@ -1015,7 +987,6 @@ metadata:
   name: vllm-service
   namespace: fed-lora-poc
 spec:
-  loadBalancerIP: YOUR_STORE_2_VLLM_LB_IP
   ports:
     - name: http
       port: 8000
@@ -1023,7 +994,7 @@ spec:
       targetPort: 8000
   selector:
     app: vllm-serving
-  type: LoadBalancer
+  type: ClusterIP
 ---
 apiVersion: v1
 kind: PersistentVolume
@@ -1239,9 +1210,6 @@ spec:
           volumeMounts:
             - mountPath: /mnt/models
               name: shared-models
-            - mountPath: /mnt/store-data
-              name: store-training-data
-              readOnly: true
             - mountPath: /dev/shm
               name: dshm
             - mountPath: /var/run/secrets/tokens/gcp-ksa
@@ -1268,19 +1236,24 @@ spec:
                        /mnt/models/store1-local-adapter \
                        /mnt/models/store2-local-adapter \
                        /mnt/models/store-fed-lora-round-1 \
-                       /mnt/models/store-fed-lora-candidate
+                       /mnt/models/store-fed-lora-candidate \
+                       /mnt/models/store-fed-lora-promoted
+              chown 1000:2000 /mnt/models
+              chmod 2775 /mnt/models
               chmod -R 2775 /mnt/models/adapters \
                             /mnt/models/edge-data \
                             /mnt/models/store1-local-adapter \
                             /mnt/models/store2-local-adapter \
                             /mnt/models/store-fed-lora-round-1 \
-                            /mnt/models/store-fed-lora-candidate
+                            /mnt/models/store-fed-lora-candidate \
+                            /mnt/models/store-fed-lora-promoted
               chown -R 1000:2000 /mnt/models/adapters \
                                  /mnt/models/edge-data \
                                  /mnt/models/store1-local-adapter \
                                  /mnt/models/store2-local-adapter \
                                  /mnt/models/store-fed-lora-round-1 \
-                                 /mnt/models/store-fed-lora-candidate
+                                 /mnt/models/store-fed-lora-candidate \
+                                 /mnt/models/store-fed-lora-promoted
               chgrp -R 2000 /mnt/models/huggingface 2>/dev/null || true
               chmod -R g+rwX /mnt/models/huggingface 2>/dev/null || true
           image: us-docker.pkg.dev/vertex-ai/vertex-vision-model-garden-dockers/pytorch-vllm-serve:gemma4
@@ -1292,55 +1265,14 @@ spec:
           volumeMounts:
             - mountPath: /mnt/models
               name: shared-models
-        - command:
-            - sh
-            - -c
-            - |
-              set -e
-              SRC="/mnt/store-data/train.jsonl"
-              DST_DIR="/mnt/models/edge-data/store-${STORE_ID}"
-              DST="${DST_DIR}/train.jsonl"
-              mkdir -p "${DST_DIR}"
-              SRC_SHA=$(sha256sum "${SRC}" | awk '{print $1}')
-              DST_SHA="missing"
-              if [ -f "${DST}" ]; then
-                DST_SHA=$(sha256sum "${DST}" | awk '{print $1}')
-              fi
-              echo "[seed-store-training-data] store=${STORE_ID} src=${SRC} (sha256=${SRC_SHA}) dst=${DST} (before_sha256=${DST_SHA})"
-              if [ ! -f "${DST}" ] || [ "${SRC_SHA}" != "${DST_SHA}" ]; then
-                cp "${SRC}" "${DST}"
-                DST_SHA=$(sha256sum "${DST}" | awk '{print $1}')
-                echo "[seed-store-training-data] Copied ${SRC} -> ${DST} (after_sha256=${DST_SHA})"
-              else
-                echo "[seed-store-training-data] ${DST} already up-to-date (sha256=${DST_SHA})"
-              fi
-          env:
-            - name: STORE_ID
-              value: "2"
-          image: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/YOUR_AR_REPO/flwr-trainer:v2.1.6
-          imagePullPolicy: IfNotPresent
-          name: seed-store-training-data
-          securityContext:
-            runAsGroup: 2000
-            runAsNonRoot: true
-            runAsUser: 1000
-          volumeMounts:
-            - mountPath: /mnt/models
-              name: shared-models
-            - mountPath: /mnt/store-data
-              name: store-training-data
-              readOnly: true
       runtimeClassName: nvidia
       securityContext:
         fsGroup: 2000
-      serviceAccountName: default
+      serviceAccountName: fl-trainer
       volumes:
         - name: shared-models
           persistentVolumeClaim:
             claimName: shared-model-pvc
-        - configMap:
-            name: store-training-data
-          name: store-training-data
         - emptyDir:
             medium: Memory
             sizeLimit: 8Gi
@@ -1629,3 +1561,100 @@ spec:
   selector:
     matchLabels:
       app: nvidia-dcgm-exporter
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/part-of: fed-lora-poc
+    fed-lora.gdcso.google.com/store: store-2
+  name: allow-supernode-ingress
+  namespace: fed-lora-poc
+spec:
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: flwr-trainer
+      ports:
+        - port: 9094
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: flwr-supernode
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/part-of: fed-lora-poc
+    fed-lora.gdcso.google.com/store: store-2
+  name: allow-trainer-metrics-ingress
+  namespace: fed-lora-poc
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              managed-by: stackdriver
+      ports:
+        - port: 9100
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: flwr-trainer
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/part-of: fed-lora-poc
+    fed-lora.gdcso.google.com/store: store-2
+  name: allow-vllm-ingress
+  namespace: fed-lora-poc
+spec:
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: flwr-trainer
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              managed-by: stackdriver
+      ports:
+        - port: 8000
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: vllm-serving
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/part-of: fed-lora-poc
+    fed-lora.gdcso.google.com/store: store-2
+  name: default-deny-ingress
+  namespace: fed-lora-poc
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress

@@ -88,8 +88,6 @@ export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
 export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
 export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
 export FLWR_SERVER_INTERNAL_LB_IP="${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
@@ -173,9 +171,9 @@ prompt_pause() {
 # In-Pod & Remote Execution Primitives
 # ------------------------------------------------------------------------------
 
-# Resilient query helper for vLLM REST endpoints
+# Resilient query helper for ClusterIP vLLM REST endpoints
 query_vllm() {
-  local target_ip="$1"
+  local store_id="$1"
   local target_ctx="$2"
   local model_name="$3"
   local prompt="$4"
@@ -200,7 +198,7 @@ EOF
   # Tier 1: Local Kubernetes Port-Forward
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "/v1/chat/completions")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "/v1/chat/completions")
     if response=$(curl -s --connect-timeout 2 "${pf_url}" \
       -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${response} ]]; then
       echo "${response}"
@@ -220,13 +218,6 @@ EOF
     return 0
   fi
 
-  # Tier 3: Direct HTTP (when running inside VPC)
-  if response=$(curl -s --connect-timeout 2 "http://${target_ip}:8000/v1/chat/completions" \
-    -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${response} ]]; then
-    echo "${response}"
-    return 0
-  fi
-
   echo '{"error": "Failed to connect to vLLM endpoint"}'
 }
 
@@ -236,7 +227,7 @@ echo -e "${CYAN}================================================================
 echo -e "${BOLD} EDGE-TO-CLOUD FEDERATED LEARNING (Fed-LoRA) — MASTER DEMO RUNNER (STAGE 0-5)${NC}"
 echo -e "${CYAN}==============================================================================${NC}"
 log_info "Starting demonstration runner (Mode: $([[ ${AUTO_MODE} == "true" ]] && echo "Automated" || echo "Interactive"), DRY_RUN=${DRY_RUN})"
-log_info "Store 1: ${STORE1_VLLM_LB_IP}:8000 | Store 2: ${STORE2_VLLM_LB_IP}:8000 | GKE: ${FLWR_SERVER_INTERNAL_LB_IP}:8080"
+log_info "Store 1: ClusterIP vllm-service:8000 | Store 2: ClusterIP vllm-service:8000 | GKE ILB FleetAPI: ${FLWR_SERVER_INTERNAL_LB_IP}:9092"
 
 # ==============================================================================
 # STAGE 0: Flower .fab Bundle Packaging & Cryptographic Provenance
@@ -285,7 +276,7 @@ if [[ ${TARGET_STAGE} -eq 0 || ${TARGET_STAGE} -eq 2 ]]; then
   echo -e "${BOLD}Architectural Context:${NC}"
   echo "• Flower SuperNode executes 4-bit QLoRA (FFA-LoRA: frozen A, trainable B, r=16, alpha=64) on GPU Slice #2."
   echo "• vLLM enters Level-1 Sleep Mode (POST /sleep?level=1) during QLoRA training and wakes (POST /wake_up) in <1s."
-  echo "• Store 1 trains on Fact A + OOD Refusal + Anchors (overlays/store-1/data/train.jsonl); Store 2 trains on Fact B + OOD Refusal + Anchors (overlays/store-2/data/train.jsonl)."
+  echo "• Store 1 trains on Fact A + OOD Refusal + Anchors (samples/store-1/train.jsonl); Store 2 trains on Fact B + OOD Refusal + Anchors (samples/store-2/train.jsonl) staged out-of-band on store PVCs."
   echo "• Zero-VRAM Teacher KL-Divergence (model.disable_adapter()) + FedProx regularizer prevents memorization collapse."
   echo "• Upon completion, ClientApp automatically hot-swaps local adapters into vLLM via REST."
   echo ""
@@ -354,7 +345,7 @@ if [[ ${TARGET_STAGE} -eq 0 || ${TARGET_STAGE} -eq 4 ]]; then
   stage4_summary=$(
     cat << 'EOF'
 Stage 4 Federated Cross-Subspace Residual Projection Results (Run 4: 15989409084762325520):
-• Control Plane: Flower SuperLink ExecAPI (:9093) + FleetAPI (:9092) (YOUR_SUPERLINK_ILB_IP).
+• Control Plane: Flower SuperLink ClusterIP ControlAPI (:9093 via svc/flwr-server-service) + ILB FleetAPI (:9092 on YOUR_SUPERLINK_ILB_IP).
 • Server-Side Init: <1ms initial_parameters seed loaded from gs://YOUR_GCS_BUCKET/adapters/gemma4-e2b/round-0/.
 • Aggregation Algorithm: Energy-Balanced Cross-Subspace Residual Projection (subspace_resid, gamma=0.85, gains=1.40x/1.30x, ||B_merged||_F=19.44).
 • SuperNodes Aggregated: 2/2 (Store 1 & Store 2 across 3 rounds: R1=0.5137 -> R2=4.0511 -> R3=4.0113, 14/14 [100.00%] PROMOTE).

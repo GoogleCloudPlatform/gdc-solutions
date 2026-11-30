@@ -57,8 +57,8 @@ if [[ -f "${SCRIPT_DIR}/../config/fed_lora_env.sh" ]]; then
 fi
 
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
+export STORE1_PF_PORT="${STORE1_PF_PORT:-18001}"
+export STORE2_PF_PORT="${STORE2_PF_PORT:-18002}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 export GLOBAL_ADAPTER_NAME="${GLOBAL_ADAPTER_NAME:-store-fed-lora-round-1}"
 
@@ -74,8 +74,8 @@ Usage: $0 [--dry-run] [--help]
 
 Stage 5 Federated Global Model Hallucination Control & 14-Probe Tiered Canary Gate Verification.
 Runs eval_local_gemma_judge.py (Two-Pass Zero-VRAM Base Gemma Judge + Deterministic
-14-Probe Canary Suite C1-C6) against Store 1 (${STORE1_VLLM_LB_IP}:8000) and
-Store 2 (${STORE2_VLLM_LB_IP}:8000) serving '${GLOBAL_ADAPTER_NAME}' (Cross-Subspace TIES, lora_alpha=64, gamma=0.56):
+14-Probe Canary Suite C1-C6) against Store 1 (127.0.0.1:${STORE1_PF_PORT} -> ClusterIP vllm-service:8000) and
+Store 2 (127.0.0.1:${STORE2_PF_PORT} -> ClusterIP vllm-service:8000) serving '${GLOBAL_ADAPTER_NAME}' (Cross-Subspace TIES, lora_alpha=64, gamma=0.56):
   - C3:       Cross-Silo Policy Transfer on both Store 1 and Store 2 (100% pass)
   - C4:       Out-of-Domain Retail Abstention (100% pass / 0% OOD contamination)
   - C5:       General Reasoning, Math (15 * 4 = 60, 25% of \$80 = \$20), & Geography (100% pass)
@@ -113,9 +113,9 @@ if [[ ${DRY_RUN} == "true" ]]; then
   EXTRA_FLAGS+=("--dry-run")
 fi
 
-log_info "1/2 Evaluating Store 1 ('${GLOBAL_ADAPTER_NAME}') at http://${STORE1_VLLM_LB_IP}:8000 ..."
+log_info "1/2 Evaluating Store 1 ('${GLOBAL_ADAPTER_NAME}') at http://127.0.0.1:${STORE1_PF_PORT} ..."
 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_local_gemma_judge.py" \
-  --vllm-url "http://${STORE1_VLLM_LB_IP}:8000" \
+  --vllm-url "http://127.0.0.1:${STORE1_PF_PORT}" \
   --adapter-name "${GLOBAL_ADAPTER_NAME}" \
   --base-model "${BASE_MODEL_ID}" \
   --store-id "1" \
@@ -125,9 +125,9 @@ log_info "1/2 Evaluating Store 1 ('${GLOBAL_ADAPTER_NAME}') at http://${STORE1_V
   "${EXTRA_FLAGS[@]}"
 log_success "Store 1 ('${GLOBAL_ADAPTER_NAME}') passed Stage 5 Federated Canary Gate (Tiered PROMOTE_TO_VLLM: C1/C2/C3/C4/C5 = 100%, C6 = 0% Fabrication, Overall = 12/14 [85.71%])."
 
-log_info "2/2 Evaluating Store 2 ('${GLOBAL_ADAPTER_NAME}') at http://${STORE2_VLLM_LB_IP}:8000 ..."
+log_info "2/2 Evaluating Store 2 ('${GLOBAL_ADAPTER_NAME}') at http://127.0.0.1:${STORE2_PF_PORT} ..."
 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_local_gemma_judge.py" \
-  --vllm-url "http://${STORE2_VLLM_LB_IP}:8000" \
+  --vllm-url "http://127.0.0.1:${STORE2_PF_PORT}" \
   --adapter-name "${GLOBAL_ADAPTER_NAME}" \
   --base-model "${BASE_MODEL_ID}" \
   --store-id "2" \

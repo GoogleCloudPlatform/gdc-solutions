@@ -26,8 +26,8 @@
 #      `flwr run apps/fed-lora gke-superlink --run-config mode="local-sft"`
 #      SuperNodes train on local datasets and hot-swap local adapters into vLLM;
 #      NoOpAggregationStrategy ensures zero model parameters leave the store!
-#   4. Step 4/6: Verify idempotent REST hot-swap against each store's vLLM
-#      LoadBalancer (`YOUR_STORE_1_VLLM_LB_IP:8000` and `YOUR_STORE_2_VLLM_LB_IP:8000`).
+#   4. Step 4/6: Verify idempotent REST hot-swap against each store's ClusterIP
+#      vLLM service (`svc/vllm-service:8000` via K8s port-forward or exec).
 #   5. Step 5/6: Query `GET /v1/models` on Store 1 and Store 2 to verify
 #      `store1-local-adapter` and `store2-local-adapter` are active.
 #   6. Step 6/6: Query GPU memory utilization (`nvidia-smi`) and container restart
@@ -81,8 +81,6 @@ export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
 export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
 export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
 export SUPERLINK_IP="${SUPERLINK_IP:-${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}}"
 export SUPERLINK_EXEC_PORT="${SUPERLINK_EXEC_PORT:-9093}"
 export SUPERLINK_LOCAL_PORT="${SUPERLINK_LOCAL_PORT:-19093}"
@@ -119,7 +117,7 @@ Usage: $0 [--min-clients N] [--dry-run] [--help]
 Orchestrates Stage 2 Siloed Local Fine-Tuning (QLoRA) using Flower SuperLink/SuperNode:
   1. Stages or verifies asymmetric training datasets in GCS (${GCS_BUCKET})
   2. Ensures 'flwr-supernode' is active on Store 1 & Store 2 and 'flwr-superlink' on GKE
-  3. Triggers Flower App centrally via ExecAPI (${SUPERLINK_IP}:9093) with mode='local-sft'
+  3. Triggers Flower App centrally via ClusterIP ControlAPI (svc/flwr-server-service:9093) with mode='local-sft'
      and requires canary_pass=1 for every participating store
   4. Verifies/executes REST calls to load 'store1-local-adapter' and 'store2-local-adapter'
   5. Queries 'GET /v1/models' on online stores to verify active local adapters
@@ -179,17 +177,16 @@ if [[ -n ${MIN_CLIENTS_OVERRIDE} && ${DRY_RUN} != "true" ]]; then
   RUN_CONFIG_ARG="${TMP_RUN_CONFIG}"
 fi
 
-# Resilient HTTP GET for vLLM models (K8s Port-Forward -> Connect Gateway exec -> Direct HTTP)
+# Resilient HTTP GET for ClusterIP vLLM models (K8s Port-Forward -> Connect Gateway exec)
 vllm_http_get() {
-  local target_ip="$1"
+  local store_id="$1"
   local path="$2"
-  local url="http://${target_ip}:8000${path}"
   local resp=""
 
   # Tier 1: Local Kubernetes Port-Forward
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "${path}")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "${path}")
     if resp=$(curl -s --connect-timeout 2 "${pf_url}" 2> /dev/null) && [[ -n ${resp} ]]; then
       echo "${resp}"
       return 0
@@ -198,7 +195,7 @@ vllm_http_get() {
 
   # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
   local ctx="${STORE1_CONTEXT}"
-  if [[ ${target_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
+  if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
   local worker_deploy="flwr-trainer"
@@ -210,26 +207,19 @@ vllm_http_get() {
     echo "${resp}"
     return 0
   fi
-
-  # Tier 3: Direct HTTP (when running inside VPC)
-  if resp=$(curl -s --connect-timeout 2 "${url}" 2> /dev/null) && [[ -n ${resp} ]]; then
-    echo "${resp}"
-    return 0
-  fi
 }
 
-# Resilient HTTP POST for vLLM endpoints
+# Resilient HTTP POST for ClusterIP vLLM endpoints
 vllm_http_post() {
-  local target_ip="$1"
+  local store_id="$1"
   local path="$2"
   local payload="$3"
-  local url="http://${target_ip}:8000${path}"
   local resp=""
 
   # Tier 1: Local Kubernetes Port-Forward
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "${path}")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "${path}")
     if resp=$(curl -s --connect-timeout 2 -X POST "${pf_url}" -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
       echo "${resp}"
       return 0
@@ -238,7 +228,7 @@ vllm_http_post() {
 
   # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
   local ctx="${STORE1_CONTEXT}"
-  if [[ ${target_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
+  if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
   local worker_deploy="flwr-trainer"
@@ -248,12 +238,6 @@ vllm_http_post() {
   if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
     curl -s --connect-timeout 5 -X POST "http://vllm-service.fed-lora-poc.svc.cluster.local:8000${path}" \
     -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
-    echo "${resp}"
-    return 0
-  fi
-
-  # Tier 3: Direct HTTP (when running inside VPC)
-  if resp=$(curl -s --connect-timeout 2 -X POST "${url}" -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
     echo "${resp}"
     return 0
   fi
@@ -274,7 +258,7 @@ run_flwr_cmd() {
   # Tier 1: Local flwr CLI if installed and superlink is port-forwarded (127.0.0.1:${SUPERLINK_LOCAL_PORT})
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/${SUPERLINK_LOCAL_PORT}" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-superlink-service "${SUPERLINK_LOCAL_PORT}:9093" < /dev/null > /dev/null 2>&1 &
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service "${SUPERLINK_LOCAL_PORT}:9093" < /dev/null > /dev/null 2>&1 &
       sleep 2
     fi
     if timeout 1 bash -c "</dev/tcp/127.0.0.1/${SUPERLINK_LOCAL_PORT}" 2> /dev/null; then
@@ -336,7 +320,6 @@ log_info "Starting Stage 2 Siloed Local Fine-Tuning Execution (DRY_RUN=${DRY_RUN
 STORE_IDS=("1" "2")
 STORE_LABELS=("Store 1 (YOUR_STORE_1_CLUSTER)" "Store 2 (YOUR_STORE_2_CLUSTER)")
 STORE_CONTEXTS=("${STORE1_CONTEXT}" "${STORE2_CONTEXT}")
-STORE_IPS=("${STORE1_VLLM_LB_IP}" "${STORE2_VLLM_LB_IP}")
 ADAPTER_NAMES=("store1-local-adapter" "store2-local-adapter")
 OUTPUT_DIRS=("/mnt/models/store1-local-adapter" "/mnt/models/store2-local-adapter")
 STEP1_VERIFIED_INDICES=()
@@ -345,16 +328,21 @@ ONLINE_STORE_INDICES=()
 # ------------------------------------------------------------------------------
 # Step 1/6: Verify store-local training datasets on edge PVCs (/mnt/models/edge-data/store-{1,2}/train.jsonl)
 # ------------------------------------------------------------------------------
-log_info "[Step 1/6] Verifying declarative store-local training datasets on edge PVCs (/mnt/models/edge-data/store-{1,2}/train.jsonl)..."
+log_info "[Step 1/6] Verifying out-of-band store-local training datasets on edge PVCs (/mnt/models/edge-data/store-{1,2}/train.jsonl)..."
 if [[ ${DRY_RUN} == "true" ]]; then
-  echo "[DRY-RUN] Verify /mnt/models/edge-data/store-1/train.jsonl and /mnt/models/edge-data/store-2/train.jsonl SHA-256 against overlays/store-{1,2}/data/train.jsonl"
+  echo "[DRY-RUN] Verify /mnt/models/edge-data/store-1/train.jsonl and /mnt/models/edge-data/store-2/train.jsonl SHA-256 against samples/store-{1,2}/train.jsonl"
   ONLINE_STORE_INDICES=(0 1)
 else
   for i in "${!STORE_IDS[@]}"; do
     sid="${STORE_IDS[$i]}"
     label="${STORE_LABELS[$i]}"
     ctx="${STORE_CONTEXTS[$i]}"
-    expected_sha=$(sha256sum "${SCRIPT_DIR}/../overlays/store-${sid}/data/train.jsonl" | awk '{print $1}')
+    if [[ ${sid} == "1" ]]; then
+      expected_file="${STORE1_TRAIN_DATA:-${SCRIPT_DIR}/../samples/store-1/train.jsonl}"
+    else
+      expected_file="${STORE2_TRAIN_DATA:-${SCRIPT_DIR}/../samples/store-2/train.jsonl}"
+    fi
+    expected_sha=$(sha256sum "${expected_file}" | awk '{print $1}')
     pvc_sha=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/flwr-trainer -c flwr-trainer -- sha256sum "/mnt/models/edge-data/store-${sid}/train.jsonl" 2> /dev/null | awk '{print $1}' || true)
     if [[ ${pvc_sha} == "${expected_sha}" ]]; then
       STEP1_VERIFIED_INDICES+=("${i}")
@@ -457,27 +445,27 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# Step 4/6: Verify Idempotent REST Hot-Swap against vLLM External LoadBalancers
+# Step 4/6: Verify Idempotent REST Hot-Swap against ClusterIP vLLM Services
 # ------------------------------------------------------------------------------
-log_info "[Step 4/6] Verifying REST adapter hot-swap against online store vLLM endpoint(s)..."
+log_info "[Step 4/6] Verifying REST adapter hot-swap against online store ClusterIP vLLM endpoint(s)..."
 
 for i in "${ONLINE_STORE_INDICES[@]}"; do
-  ip="${STORE_IPS[$i]}"
+  sid="${STORE_IDS[$i]}"
   adapter_name="${ADAPTER_NAMES[$i]}"
   output_dir="${OUTPUT_DIRS[$i]}"
   label="${STORE_LABELS[$i]}"
 
   if [[ ${DRY_RUN} == "true" ]]; then
-    echo "[DRY-RUN] curl -s -X POST http://${ip}:8000/v1/load_lora_adapter -H \"Content-Type: application/json\" -d '{\"lora_name\": \"${adapter_name}\", \"lora_path\": \"${output_dir}\"}'"
+    echo "[DRY-RUN] POST /v1/load_lora_adapter (Store ${sid} ClusterIP vllm-service:8000): {\"lora_name\": \"${adapter_name}\", \"lora_path\": \"${output_dir}\"}"
     continue
   fi
 
-  log_info "${label} (${ip}:8000): Waking vLLM and ensuring '${adapter_name}' is loaded..."
-  vllm_http_post "${ip}" "/wake_up" '{"tags": ["weights", "kv_cache"]}' > /dev/null 2>&1 || true
-  load_resp=$(vllm_http_post "${ip}" "/v1/load_lora_adapter" \
+  log_info "${label} (ClusterIP vllm-service:8000): Waking vLLM and ensuring '${adapter_name}' is loaded..."
+  vllm_http_post "${sid}" "/wake_up" '{"tags": ["weights", "kv_cache"]}' > /dev/null 2>&1 || true
+  load_resp=$(vllm_http_post "${sid}" "/v1/load_lora_adapter" \
     "{\"lora_name\": \"${adapter_name}\", \"lora_path\": \"${output_dir}\"}" || true)
 
-  log_success "${label} (${ip}:8000): Hot-swapped LoRA adapter '${adapter_name}' into vLLM serving engine (Response: ${load_resp:-OK})."
+  log_success "${label} (ClusterIP vllm-service:8000): Hot-swapped LoRA adapter '${adapter_name}' into vLLM serving engine (Response: ${load_resp:-OK})."
 done
 
 # ------------------------------------------------------------------------------
@@ -486,21 +474,21 @@ done
 log_info "[Step 5/6] Querying 'GET /v1/models' to verify active local LoRA adapters..."
 
 for i in "${ONLINE_STORE_INDICES[@]}"; do
-  ip="${STORE_IPS[$i]}"
+  sid="${STORE_IDS[$i]}"
   adapter_name="${ADAPTER_NAMES[$i]}"
   label="${STORE_LABELS[$i]}"
 
   if [[ ${DRY_RUN} == "true" ]]; then
-    echo "[DRY-RUN] curl -s http://${ip}:8000/v1/models | grep -q \"${adapter_name}\""
-    log_success "${label} (${ip}:8000): Adapter '${adapter_name}' confirmed listed in /v1/models (DRY-RUN)."
+    echo "[DRY-RUN] GET /v1/models (Store ${sid} ClusterIP vllm-service:8000) | grep -q \"${adapter_name}\""
+    log_success "${label} (ClusterIP vllm-service:8000): Adapter '${adapter_name}' confirmed listed in /v1/models (DRY-RUN)."
     continue
   fi
 
-  models_json=$(vllm_http_get "${ip}" "/v1/models" || true)
+  models_json=$(vllm_http_get "${sid}" "/v1/models" || true)
   if echo "${models_json}" | grep -q "${adapter_name}"; then
-    log_success "${label} (${ip}:8000): Verified '${adapter_name}' is actively listed in GET /v1/models."
+    log_success "${label} (ClusterIP vllm-service:8000): Verified '${adapter_name}' is actively listed in GET /v1/models."
   else
-    log_error "${label} (${ip}:8000): Adapter '${adapter_name}' was NOT found in GET /v1/models response!"
+    log_error "${label} (ClusterIP vllm-service:8000): Adapter '${adapter_name}' was NOT found in GET /v1/models response!"
     exit 1
   fi
 done

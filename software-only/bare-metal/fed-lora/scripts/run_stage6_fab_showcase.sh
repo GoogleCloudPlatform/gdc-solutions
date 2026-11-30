@@ -157,7 +157,7 @@ s2_restarts_before=$(kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc get p
 # Step 4: Stream .fab over gRPC via flwr run and verify SuperLink fab-hash
 log_info "[Step 3/4] Streaming ${FAB_KB} KB .fab bundle over gRPC to SuperLink -> SuperNodes..."
 if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-superlink-service 19093:9093 > /dev/null 2>&1 &
+  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service 19093:9093 > /dev/null 2>&1 &
   sleep 2
 fi
 

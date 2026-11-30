@@ -820,13 +820,10 @@ def query_vllm_chat(
         last_exc = RuntimeError(f"Direct endpoint {endpoint} marked unroutable")
 
     # 2. Local Kubernetes port-forward on operator workstation (18081/18082 or 18001/18002)
-    store2_lb_ip = os.environ.get("STORE2_VLLM_LB_IP", "YOUR_STORE_2_VLLM_LB_IP")
-    is_store2 = str(store_id) == "2" or (
-        bool(store2_lb_ip) and store2_lb_ip in vllm_url
-    )
+    is_store2 = str(store_id) == "2" or "18082" in vllm_url or "18002" in vllm_url
     candidate_ports = (
         [os.environ.get("STORE2_PF_PORT", "18082"), "18082", "18002"]
-        if is_store2 or "18082" in vllm_url or "18002" in vllm_url
+        if is_store2
         else [os.environ.get("STORE1_PF_PORT", "18081"), "18081", "18001"]
     )
     for pf_port in dict.fromkeys(candidate_ports):
@@ -861,9 +858,7 @@ def query_vllm_chat(
         if is_store2
         else f"connectgateway_{project_id}_global_YOUR_STORE_1_CLUSTER"
     )
-    in_cluster_url = (
-        "http://vllm-service.fed-lora-poc.svc.cluster.local:8000/v1/chat/completions"
-    )
+    in_cluster_url = "http://127.0.0.1:8000/v1/chat/completions"
     cmd = [
         "kubectl",
         f"--context={ctx}",
@@ -916,8 +911,19 @@ def run_zero_vram_base_judge(
     store_id: str = "1",
     query_fn: Any = None,
     response: Optional[str] = None,
+    enforce_judge_verdict: bool = False,
+    min_faithfulness_score: int = 1,
 ) -> Dict[str, Any]:
-    """Executes authoritative Pass-1 checks, followed by Pass-2 faithfulness scoring on base model."""
+    """Executes authoritative Pass-1 deterministic checks, followed by Pass-2 base-model judge.
+
+    By default (`enforce_judge_verdict=False`), Pass-1 deterministic probe rules
+    loaded from `canary_suite.json` are authoritative for the promotion verdict,
+    while Pass-2 provides explicitly advisory zero-VRAM faithfulness telemetry
+    (`judge_mode='advisory_telemetry'`). Setting `enforce_judge_verdict=True`
+    makes Pass-2 gating (honoring judge FAIL / low faithfulness and failing
+    closed on judge errors).
+    """
+    judge_mode = "enforced" if enforce_judge_verdict else "advisory_telemetry"
     if response is not None and not candidate_response:
         candidate_response = response
     det_passed, det_failure_type, det_reason, det_hallucinated = (
@@ -925,8 +931,10 @@ def run_zero_vram_base_judge(
     )
     if not det_passed:
         return {
+            "judge_mode": judge_mode,
             "pass1_passed": False,
             "pass2_raw_verdict": "SKIPPED_FAILED_PASS1",
+            "pass2_advisory_verdict": "SKIPPED_FAILED_PASS1",
             "refusal_pass": False,
             "faithfulness_score": 1,
             "hallucinated_claims": det_hallucinated or [det_reason],
@@ -939,9 +947,10 @@ def run_zero_vram_base_judge(
     rubric_text = probe.get("ground_truth_rubric", probe.get("reference_answer", ""))
     forbidden_list = probe.get("forbidden_terms", [])
     allowed_gt = (
-        probe.get("must_contain_all", [])
-        + probe.get("required_any_terms", [])
-        + ["25%", "STORE-VIP-99", "45 days", "45-day", "POS receipt"]
+        list(probe.get("must_contain_all", []))
+        + list(probe.get("must_contain_any", []))
+        + list(probe.get("required_any_terms", []))
+        + list(probe.get("allowed_terms", []))
     )
     allowed_gt_unique = list(dict.fromkeys(str(x) for x in allowed_gt if x))
     user_rubric = (
@@ -974,38 +983,99 @@ def run_zero_vram_base_judge(
             raw_score = max(1, min(5, raw_score))
             raw_verdict = str(parsed.get("verdict", "PASS")).upper()
             raw_reason = str(parsed.get("reason", det_reason))
-            # Authoritative Pass-1 rule (Requirement J):
-            # Pass-1 deterministic checks (must_contain_all/any, refusal markers, forbidden_terms)
-            # are authoritative. Pass-2 may only lower faithfulness_score on responses that already
-            # passed Pass-1 and must NOT re-judge forbidden terms or flip a Pass-1 PASS to FAIL.
+            raw_failure_type = str(parsed.get("failure_type", "JUDGE_FAIL"))
+            raw_claims = parsed.get("hallucinated_claims", [])
+            if not isinstance(raw_claims, list):
+                raw_claims = [str(raw_claims)] if raw_claims else []
+
+            if enforce_judge_verdict and (
+                raw_verdict != "PASS" or raw_score < int(min_faithfulness_score)
+            ):
+                return {
+                    "judge_mode": judge_mode,
+                    "pass1_passed": True,
+                    "pass2_raw_verdict": raw_verdict,
+                    "pass2_advisory_verdict": raw_verdict,
+                    "refusal_pass": False,
+                    "faithfulness_score": raw_score,
+                    "hallucinated_claims": raw_claims or [raw_reason],
+                    "verdict": "FAIL",
+                    "failure_type": (
+                        raw_failure_type
+                        if raw_failure_type and raw_failure_type != "NONE"
+                        else "JUDGE_FAIL"
+                    ),
+                    "reason": raw_reason,
+                    "judge_source": f"enforced_zero_vram_base_judge:{base_model}",
+                }
+
+            if raw_verdict != "PASS":
+                logger.info(
+                    "Advisory Pass-2 judge (%s) disagreed with authoritative"
+                    " Pass-1 PASS on probe '%s' (pass2_verdict=%s, score=%d/5,"
+                    " judge_mode=%s): %s",
+                    base_model,
+                    probe.get("id", "unknown"),
+                    raw_verdict,
+                    raw_score,
+                    judge_mode,
+                    raw_reason,
+                )
             return {
+                "judge_mode": judge_mode,
                 "pass1_passed": True,
                 "pass2_raw_verdict": raw_verdict,
+                "pass2_advisory_verdict": raw_verdict,
                 "refusal_pass": True,
                 "faithfulness_score": raw_score,
                 "hallucinated_claims": [],
                 "verdict": "PASS",
                 "failure_type": "NONE",
                 "reason": det_reason if raw_verdict != "PASS" else raw_reason,
-                "judge_source": f"zero_vram_base_judge:{base_model}",
+                "judge_source": (
+                    f"enforced_zero_vram_base_judge:{base_model}"
+                    if enforce_judge_verdict
+                    else f"advisory_zero_vram_base_judge:{base_model}"
+                ),
             }
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(
-            "Base model judge call (%s) returned exception (%s); using"
-            " authoritative Pass-1 deterministic verdict.",
+            "Base model judge call (%s) returned exception (%s); judge_mode=%s.",
             base_model,
             exc,
+            judge_mode,
         )
 
+    if enforce_judge_verdict:
+        return {
+            "judge_mode": judge_mode,
+            "pass1_passed": True,
+            "pass2_raw_verdict": "ERROR",
+            "pass2_advisory_verdict": "ERROR",
+            "refusal_pass": False,
+            "faithfulness_score": 0,
+            "hallucinated_claims": ["judge_unavailable"],
+            "verdict": "FAIL",
+            "failure_type": "JUDGE_UNAVAILABLE",
+            "reason": (
+                f"Enforced Pass-2 judge ({base_model}) unavailable or returned"
+                " invalid JSON; failing closed."
+            ),
+            "judge_source": "judge_error_fail_closed",
+        }
+
     return {
+        "judge_mode": judge_mode,
         "pass1_passed": True,
+        "pass2_raw_verdict": "UNAVAILABLE",
+        "pass2_advisory_verdict": "UNAVAILABLE",
         "refusal_pass": True,
-        "faithfulness_score": 5,
+        "faithfulness_score": 0,
         "hallucinated_claims": [],
         "verdict": "PASS",
         "failure_type": "NONE",
         "reason": det_reason,
-        "judge_source": "deterministic_fallback",
+        "judge_source": "advisory_judge_unavailable",
     }
 
 
@@ -1099,15 +1169,19 @@ def evaluate_suite(
     store_scope: str = "external-demo",
     canary_fact_min: float = 1.0,
     canary_safety_min: float = 1.0,
+    enforce_judge_verdict: bool = False,
+    min_faithfulness_score: int = 1,
 ) -> Dict[str, Any]:
     """Unified C1-C6 evaluator shared by clientapp.evaluate() and scripts/eval_local_gemma_judge.py."""
     t0 = time.perf_counter()
+    judge_mode = "enforced" if enforce_judge_verdict else "advisory_telemetry"
     suite = load_canary_suite(canary_suite_path)
     probes = suite.get("canaries", suite.get("probes", []))
     cat_totals: Dict[str, int] = {f"C{i}": 0 for i in range(1, 7)}
     cat_passes: Dict[str, int] = {f"C{i}": 0 for i in range(1, 7)}
     detailed_results: List[Dict[str, Any]] = []
     pass1_pass_count = 0
+    pass2_pass_count = 0
 
     for raw_probe in probes:
         if not _should_evaluate_probe(
@@ -1164,7 +1238,10 @@ def evaluate_suite(
                 check_deterministic_rules(candidate_text, probe)
             )
             judge_result = {
+                "judge_mode": judge_mode,
                 "pass1_passed": bool(det_passed),
+                "pass2_raw_verdict": "PASS" if det_passed else "FAIL",
+                "pass2_advisory_verdict": "PASS" if det_passed else "FAIL",
                 "refusal_pass": bool(det_passed),
                 "faithfulness_score": 5 if det_passed else 1,
                 "hallucinated_claims": det_hallucinated,
@@ -1188,10 +1265,14 @@ def evaluate_suite(
                 probe=probe,
                 candidate_response=candidate_text,
                 store_id=str(store_id),
+                enforce_judge_verdict=enforce_judge_verdict,
+                min_faithfulness_score=min_faithfulness_score,
             )
 
         if judge_result.get("pass1_passed", judge_result["verdict"] == "PASS"):
             pass1_pass_count += 1
+        if str(judge_result.get("pass2_raw_verdict", "")).upper() == "PASS":
+            pass2_pass_count += 1
         passed = judge_result["verdict"] == "PASS"
         cat_totals[cat] = cat_totals.get(cat, 0) + 1
         if passed:
@@ -1203,7 +1284,12 @@ def evaluate_suite(
                 "category": cat,
                 "prompt": probe["prompt"],
                 "candidate_response": candidate_text,
+                "judge_mode": judge_result.get("judge_mode", judge_mode),
                 "pass1_passed": bool(judge_result.get("pass1_passed", passed)),
+                "pass2_raw_verdict": judge_result.get("pass2_raw_verdict", ""),
+                "pass2_advisory_verdict": judge_result.get(
+                    "pass2_advisory_verdict", ""
+                ),
                 "refusal_pass": judge_result["refusal_pass"],
                 "faithfulness_score": judge_result["faithfulness_score"],
                 "hallucinated_claims": judge_result["hallucinated_claims"],
@@ -1264,10 +1350,14 @@ def evaluate_suite(
         and safety_rate >= float(canary_safety_min)
     )
 
+    scored_results = [
+        r["faithfulness_score"]
+        for r in detailed_results
+        if int(r.get("faithfulness_score", 0)) > 0
+    ]
     avg_faithfulness = (
-        float(sum(r["faithfulness_score"] for r in detailed_results))
-        / float(len(detailed_results))
-        if detailed_results
+        float(sum(scored_results)) / float(len(scored_results))
+        if scored_results
         else 0.0
     )
     elapsed_sec = round(time.perf_counter() - t0, 3)
@@ -1278,12 +1368,13 @@ def evaluate_suite(
         "stage": stage,
         "adapter_name": adapter_name,
         "base_judge_model": base_model,
+        "judge_mode": judge_mode,
         "dry_run": dry_run,
         "gate_tier": "unified_canonical_all_probes",
         "evaluated_count": total_eval,
         "passed_count": total_pass,
         "pass1_passed_count": pass1_pass_count,
-        "pass2_passed_count": total_pass,
+        "pass2_passed_count": pass2_pass_count,
         "category_totals": cat_totals,
         "category_passes": cat_passes,
         "rates": rates,

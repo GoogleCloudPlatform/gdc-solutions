@@ -13,13 +13,6 @@
 # limitations under the License.
 
 apiVersion: kustomize.config.k8s.io/v1beta1
-configMapGenerator:
-  - files:
-      - train.jsonl=data/train.jsonl
-    name: store-training-data
-    namespace: fed-lora-poc
-    options:
-      disableNameSuffixHash: true
 kind: Kustomization
 labels:
   - includeSelectors: false
@@ -37,13 +30,6 @@ patches:
       namespace: kube-system
       version: v1alpha1
   - patch: |-
-      - op: add
-        path: /spec/loadBalancerIP
-        value: YOUR_STORE_1_VLLM_LB_IP
-    target:
-      kind: Service
-      name: vllm-service
-  - patch: |-
       - op: replace
         path: /spec/template/spec/containers/0/env/1/value
         value: "1"
@@ -51,9 +37,6 @@ patches:
       kind: Deployment
       name: flwr-supernode
   - patch: |-
-      - op: replace
-        path: /spec/template/spec/initContainers/1/env/0/value
-        value: "1"
       - op: replace
         path: /spec/template/spec/containers/0/env/1/value
         value: "1"

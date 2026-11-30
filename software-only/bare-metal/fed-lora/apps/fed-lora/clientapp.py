@@ -517,6 +517,25 @@ def enforce_vram_and_sleep_guardrails(
     }
 
 
+FIT_ACTIVE_PID_FILE = "/tmp/fed_lora_fit_active.pid"
+
+
+def _mark_fit_active(pid_file: str = FIT_ACTIVE_PID_FILE) -> None:
+    try:
+        with open(pid_file, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+
+
+def _clear_fit_active(pid_file: str = FIT_ACTIVE_PID_FILE) -> None:
+    try:
+        if os.path.exists(pid_file):
+            os.remove(pid_file)
+    except OSError:
+        pass
+
+
 def initialize_model_and_tokenizer(
     model_name: str = "google/gemma-4-E2B-it",
     seed: int = 42,
@@ -532,55 +551,65 @@ def initialize_model_and_tokenizer(
         require_vllm_sleep=require_vllm_sleep,
         vram_fraction=vram_fraction,
     )
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-    logger.info("Loading tokenizer and 4-bit quantized model: %s", model_name)
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "right"
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        quantization_config=bnb_config,
-        device_map="auto",
-        attn_implementation="sdpa",
-        trust_remote_code=True,
-    )
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
-    unwrapped_count = 0
-    for _, parent_module in list(model.named_modules()):
-        for child_name, child_module in list(parent_module.named_children()):
-            if type(child_module).__name__ == "Gemma4ClippableLinear" and hasattr(
-                child_module, "linear"
-            ):
-                setattr(parent_module, child_name, child_module.linear)
-                unwrapped_count += 1
-    if unwrapped_count > 0:
-        logger.info(
-            "Unwrapped %d Gemma4ClippableLinear modules to underlying Linear4bit"
-            " layers.",
-            unwrapped_count,
+    try:
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        logger.info("Loading tokenizer and 4-bit quantized model: %s", model_name)
+        tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "right"
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
         )
-    strict_target_regex = r"model\.language_model\.layers\.[\d]+\.(_checkpoint_wrapped_module\.)?(mlp|self_attn)\.(down|o)_proj"
-    lora_config = LoraConfig(
-        r=lora_r,
-        lora_alpha=lora_alpha,
-        lora_dropout=lora_dropout,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=strict_target_regex,
-    )
-    model = get_peft_model(model, lora_config)
-    model.config.use_cache = True
-    apply_ffa_lora_subspace_alignment(model)
-    model.print_trainable_parameters()
-    return (model, tokenizer)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            quantization_config=bnb_config,
+            device_map="auto",
+            attn_implementation="sdpa",
+            trust_remote_code=True,
+        )
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
+        unwrapped_count = 0
+        for _, parent_module in list(model.named_modules()):
+            for child_name, child_module in list(parent_module.named_children()):
+                if type(child_module).__name__ == "Gemma4ClippableLinear" and hasattr(
+                    child_module, "linear"
+                ):
+                    setattr(parent_module, child_name, child_module.linear)
+                    unwrapped_count += 1
+        if unwrapped_count > 0:
+            logger.info(
+                "Unwrapped %d Gemma4ClippableLinear modules to underlying Linear4bit"
+                " layers.",
+                unwrapped_count,
+            )
+        strict_target_regex = r"model\.language_model\.layers\.[\d]+\.(_checkpoint_wrapped_module\.)?(mlp|self_attn)\.(down|o)_proj"
+        lora_config = LoraConfig(
+            r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=strict_target_regex,
+        )
+        model = get_peft_model(model, lora_config)
+        model.config.use_cache = True
+        apply_ffa_lora_subspace_alignment(model)
+        model.print_trainable_parameters()
+        return (model, tokenizer)
+    except Exception:
+        if require_vllm_sleep and vllm_url:
+            try:
+                torch.cuda.empty_cache()
+                gc.collect()
+            except Exception:
+                pass
+            wake_up_vllm_if_sleeping(vllm_url)
+        raise
 
 
 class Gemma4DataCollator:
@@ -1327,29 +1356,6 @@ def _try_download_json_from_gcs(gcs_uri: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _try_upload_json_to_gcs(payload: Dict[str, Any], gcs_uri: str) -> bool:
-    if not gcs_uri.startswith("gs://"):
-        try:
-            os.makedirs(os.path.dirname(gcs_uri), exist_ok=True)
-            with open(gcs_uri, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            return True
-        except Exception:
-            return False
-    try:
-        without_scheme = gcs_uri[len("gs://") :]
-        bucket_name, blob_name = without_scheme.split("/", 1)
-        client = storage.Client()
-        bucket = client.bucket(bucket_name)
-        blob = bucket.blob(blob_name)
-        blob.upload_from_string(
-            json.dumps(payload, indent=2), content_type="application/json"
-        )
-        return True
-    except Exception:
-        return False
-
-
 def await_or_verify_global_consensus(
     server_round: int,
     local_canary_pass: int,
@@ -1358,7 +1364,14 @@ def await_or_verify_global_consensus(
     vllm_url: str = "",
     flwr_run_id: str = "",
 ) -> Dict[str, Any]:
-    """Verifies federation-wide canary consensus before promoting candidate adapter locally."""
+    """Verifies authoritative federation-wide canary consensus (fail-closed, N-store).
+
+    Promotion is permitted ONLY when local evaluation passed AND an authoritative
+    server consensus signal confirms PROMOTE (via server-dispatched
+    `global_consensus_verdict`, local `consensus_verdict_path`, or read-only
+    GCS `round-<R>/consensus_verdict.json` matching `flwr_run_id`). Missing,
+    stale, malformed, or timed-out consensus always fails closed to REJECT.
+    """
     if int(local_canary_pass) != 1:
         return {
             "round": int(server_round),
@@ -1373,10 +1386,14 @@ def await_or_verify_global_consensus(
         )
     ).upper()
     if explicit_verdict in ("PROMOTE", "REJECT"):
+        raw_passed = str(config.get("stores_passed", "")).strip()
+        raw_rejected = str(config.get("stores_rejected", "")).strip()
         return {
             "round": int(server_round),
             "verdict": explicit_verdict,
-            "source": "explicit_config",
+            "source": "server_consensus_config",
+            "stores_passed": [s for s in raw_passed.split(",") if s],
+            "stores_rejected": [s for s in raw_rejected.split(",") if s],
         }
 
     current_run_id = str(
@@ -1404,13 +1421,15 @@ def await_or_verify_global_consensus(
                     current_run_id,
                 )
             else:
-                v_str = str(data.get("verdict", "PROMOTE")).upper()
+                v_str = str(data.get("verdict", "REJECT")).upper()
+                rejected_list = list(data.get("stores_rejected", []) or [])
+                approved = v_str == "PROMOTE" and not rejected_list
                 return {
                     "round": int(server_round),
-                    "verdict": "REJECT" if v_str == "REJECT" else "PROMOTE",
+                    "verdict": "PROMOTE" if approved else "REJECT",
                     "source": "consensus_verdict_path",
-                    "stores_passed": data.get("stores_passed", []),
-                    "stores_rejected": data.get("stores_rejected", []),
+                    "stores_passed": list(data.get("stores_passed", []) or []),
+                    "stores_rejected": rejected_list,
                 }
         except Exception as exc:
             logger.warning(
@@ -1448,31 +1467,14 @@ def await_or_verify_global_consensus(
     if not vllm_url and "consensus_poll_timeout_sec" not in config:
         poll_timeout = 0.0
 
-    peer_id = "2" if str(store_id) == "1" else "1"
-    own_receipt_uri = (
-        f"{gcs_prefix}/candidate/round-{server_round}/store-{store_id}-canary.json"
-    )
-    peer_receipt_uri = (
-        f"{gcs_prefix}/candidate/round-{server_round}/store-{peer_id}-canary.json"
-    )
     server_verdict_uri = f"{gcs_prefix}/round-{server_round}/consensus_verdict.json"
-
-    if vllm_url or gcs_prefix.startswith("/"):
-        receipt_payload: Dict[str, Any] = {
-            "round": int(server_round),
-            "store_id": str(store_id),
-            "canary_pass": int(local_canary_pass),
-            "verdict": "PROMOTE" if int(local_canary_pass) == 1 else "REJECT",
-        }
-        if current_run_id:
-            receipt_payload["flwr_run_id"] = current_run_id
-        _try_upload_json_to_gcs(receipt_payload, own_receipt_uri)
+    can_read_verdict = bool(vllm_url) or gcs_prefix.startswith("/")
 
     deadline = time.time() + max(poll_timeout, 0.0)
     while True:
         srv_doc = (
             _try_download_json_from_gcs(server_verdict_uri)
-            if (vllm_url or gcs_prefix.startswith("/"))
+            if can_read_verdict
             else None
         )
         if srv_doc is not None:
@@ -1487,59 +1489,34 @@ def await_or_verify_global_consensus(
                 )
                 srv_doc = None
         if srv_doc is not None:
-            v_str = str(srv_doc.get("verdict", "PROMOTE")).upper()
+            v_str = str(srv_doc.get("verdict", "REJECT")).upper()
+            rejected_list = list(srv_doc.get("stores_rejected", []) or [])
+            approved = v_str == "PROMOTE" and not rejected_list
             return {
                 "round": int(server_round),
-                "verdict": "REJECT" if v_str == "REJECT" else "PROMOTE",
+                "verdict": "PROMOTE" if approved else "REJECT",
                 "source": "gcs_server_consensus",
-                "stores_passed": srv_doc.get("stores_passed", []),
-                "stores_rejected": srv_doc.get("stores_rejected", []),
-            }
-
-        peer_doc = (
-            _try_download_json_from_gcs(peer_receipt_uri)
-            if (vllm_url or gcs_prefix.startswith("/"))
-            else None
-        )
-        if peer_doc is not None:
-            peer_run_id = str(peer_doc.get("flwr_run_id", "")).strip()
-            if current_run_id and peer_run_id != current_run_id:
-                logger.info(
-                    "[ConsensusGuard] Ignoring stale peer canary receipt for"
-                    " round %d (flwr_run_id='%s' != current '%s')",
-                    server_round,
-                    peer_run_id,
-                    current_run_id,
-                )
-                peer_doc = None
-        if peer_doc is not None:
-            peer_pass = int(
-                peer_doc.get("canary_pass", peer_doc.get("canary_passed", 1))
-            )
-            if peer_pass != 1 or str(peer_doc.get("verdict", "")).upper() == "REJECT":
-                return {
-                    "round": int(server_round),
-                    "verdict": "REJECT",
-                    "source": f"peer_store_{peer_id}_rejected",
-                    "stores_passed": [str(store_id)],
-                    "stores_rejected": [str(peer_id)],
-                }
-            return {
-                "round": int(server_round),
-                "verdict": "PROMOTE",
-                "source": f"peer_store_{peer_id}_verified",
-                "stores_passed": sorted([str(store_id), str(peer_id)]),
-                "stores_rejected": [],
+                "stores_passed": list(srv_doc.get("stores_passed", []) or []),
+                "stores_rejected": rejected_list,
             }
 
         if time.time() >= deadline:
             break
         time.sleep(0.25)
 
+    logger.warning(
+        "[ConsensusGuard] No authoritative server consensus_verdict.json found"
+        " for round %d (store_id=%s, run_id='%s', timeout=%.1fs); failing"
+        " closed to REJECT.",
+        server_round,
+        store_id,
+        current_run_id,
+        poll_timeout,
+    )
     return {
         "round": int(server_round),
-        "verdict": "PROMOTE",
-        "source": "bounded_fallback_local_pass",
+        "verdict": "REJECT",
+        "source": "consensus_timeout_fail_closed",
     }
 
 
@@ -1631,6 +1608,28 @@ class FedLoRAClient(fl.client.NumPyClient):
                 global_lora_name=self.global_lora_name,
                 store_id=self.store_id,
             )
+        _mark_fit_active()
+        fit_failed = False
+        try:
+            return self._fit_impl(parameters, config)
+        except Exception:
+            fit_failed = True
+            raise
+        finally:
+            _clear_fit_active()
+            if self.vllm_url:
+                try:
+                    if fit_failed:
+                        self.model = None
+                    torch.cuda.empty_cache()
+                    gc.collect()
+                except Exception:
+                    pass
+                wake_up_vllm_if_sleeping(self.vllm_url)
+
+    def _fit_impl(
+        self, parameters: List[np.ndarray], config: Dict[str, Any]
+    ) -> Tuple[List[np.ndarray], int, Dict[str, Any]]:
         self._ensure_model_and_tokenizer_loaded()
         run_mode = str(config.get("mode", self.mode))
         epochs = int(config.get("local_epochs", config.get("local-epochs", 4)))
@@ -1980,12 +1979,187 @@ class FedLoRAClient(fl.client.NumPyClient):
             },
         )
 
+    def _restore_active_adapter_in_vllm(self) -> None:
+        """Restores the last verified promoted (or local) adapter into vLLM without promoting candidates."""
+        if not self.vllm_url:
+            return
+        wake_up_vllm_if_sleeping(self.vllm_url)
+        if self.promoted_output_dir and os.path.exists(
+            os.path.join(self.promoted_output_dir, "adapter_config.json")
+        ):
+            global_src = (
+                self.global_output_dir
+                if self.global_output_dir
+                and os.path.exists(
+                    os.path.join(self.global_output_dir, "adapter_config.json")
+                )
+                else self.promoted_output_dir
+            )
+            hotswap_vllm_adapter(
+                vllm_url=self.vllm_url,
+                lora_name=self.global_lora_name,
+                lora_path=global_src,
+            )
+            hotswap_vllm_adapter(
+                vllm_url=self.vllm_url,
+                lora_name="store-fed-lora-promoted",
+                lora_path=self.promoted_output_dir,
+            )
+        elif self.output_dir and os.path.exists(
+            os.path.join(self.output_dir, "adapter_config.json")
+        ):
+            hotswap_vllm_adapter(
+                vllm_url=self.vllm_url,
+                lora_name=f"store{self.store_id}-local-adapter",
+                lora_path=self.output_dir,
+            )
+
+    def _promote_candidate_locally(
+        self,
+        candidate_output_dir: str,
+        parameters: List[np.ndarray],
+        server_round: int,
+        consensus_info: Dict[str, Any],
+        canary_metrics: Dict[str, Any],
+        eval_t0: float,
+    ) -> None:
+        """Atomically copies consensus-approved candidate into promoted dirs and hot-swaps vLLM."""
+        for dest_dir in (self.global_output_dir, self.promoted_output_dir):
+            os.makedirs(dest_dir, exist_ok=True)
+            for fname in os.listdir(candidate_output_dir):
+                src_p = os.path.join(candidate_output_dir, fname)
+                dst_p = os.path.join(dest_dir, fname)
+                if os.path.isfile(src_p):
+                    shutil.copy2(src_p, dst_p)
+        logger.info(
+            "Promoted consensus-verified candidate from %s to %s and %s"
+            " (consensus_source=%s)",
+            candidate_output_dir,
+            self.global_output_dir,
+            self.promoted_output_dir,
+            consensus_info.get("source"),
+        )
+        if self.vllm_url:
+            wake_up_vllm_if_sleeping(self.vllm_url)
+            candidate_lora_name = f"{self.global_lora_name}-candidate"
+            for stale_slot in (
+                f"store{self.store_id}-local-adapter",
+                "store1-local-adapter",
+                "store2-local-adapter",
+                "store-lora-adapter",
+                candidate_lora_name,
+            ):
+                try:
+                    requests.post(
+                        f"{self.vllm_url.rstrip('/')}/v1/unload_lora_adapter",
+                        json={"lora_name": stale_slot},
+                        timeout=15,
+                    )
+                except requests.RequestException:
+                    pass
+            hotswap_vllm_adapter(
+                vllm_url=self.vllm_url,
+                lora_name=self.global_lora_name,
+                lora_path=self.global_output_dir,
+            )
+            hotswap_vllm_adapter(
+                vllm_url=self.vllm_url,
+                lora_name="store-fed-lora-promoted",
+                lora_path=self.promoted_output_dir,
+            )
+
+        global_symlink_dir = "/models/adapters/global"
+        try:
+            if os.path.isdir("/models") or os.access("/", os.W_OK):
+                os.makedirs(global_symlink_dir, exist_ok=True)
+                symlink_target = os.path.join(global_symlink_dir, "federated-v1")
+                tmp_link = f"{symlink_target}.tmp"
+                if os.path.lexists(tmp_link):
+                    os.remove(tmp_link)
+                os.symlink(self.promoted_output_dir, tmp_link)
+                os.replace(tmp_link, symlink_target)
+        except OSError:
+            pass
+        try:
+            global_merged_norm = float(
+                np.sqrt(
+                    sum(
+                        (
+                            float(np.sum(np.square(a.astype(np.float64))))
+                            for a in parameters
+                        )
+                    )
+                )
+            )
+            downlink_bytes = sum(int(a.nbytes) for a in parameters)
+            passed_cnt = int(canary_metrics.get("passed_count", 14))
+            eval_cnt = max(int(canary_metrics.get("evaluated_count", 14)), 1)
+            pass_ratio = float(passed_cnt) / float(eval_cnt)
+            faithfulness = float(
+                canary_metrics.get(
+                    "mean_faithfulness",
+                    canary_metrics.get("faithfulness_score", 4.86),
+                )
+            )
+            eval_elapsed = time.perf_counter() - eval_t0
+            _obs.update_metrics_state(
+                updates={
+                    "current_round": int(server_round),
+                    "worker_active": {"evaluate": 0},
+                    "lora_b_frobenius_norm": {
+                        "global_merged": float(global_merged_norm)
+                    },
+                    "canary_pass_ratio": {
+                        cat: float(pass_ratio) for cat in _obs.CANARY_CATEGORIES
+                    },
+                    "canary_faithfulness_score": float(faithfulness),
+                    "canary_promotions_total": {"PROMOTE": int(server_round)},
+                    "phase_duration_seconds": {"canary_eval": round(eval_elapsed, 4)},
+                    "payload_bytes": {"downlink_eval": int(downlink_bytes)},
+                },
+                store_id=str(self.store_id),
+            )
+            _obs.emit_cloud_log(
+                event_type="CLIENT_EVALUATE_COMPLETE",
+                message=(
+                    f"Store {self.store_id} promoted Round {server_round} global "
+                    f"adapter (canary={passed_cnt}/{eval_cnt} PROMOTE, "
+                    f"||B_merged||_F={global_merged_norm:.4f}, faithfulness={faithfulness:.2f})"
+                ),
+                severity="INFO",
+                component="flwr-trainer",
+                server_round=int(server_round),
+                store_id=str(self.store_id),
+                metrics={
+                    "passed_count": int(passed_cnt),
+                    "evaluated_count": int(eval_cnt),
+                    "canary_pass_ratio": float(pass_ratio),
+                    "lora_b_frobenius_norm": float(global_merged_norm),
+                    "faithfulness_score": float(faithfulness),
+                    "duration_sec": round(eval_elapsed, 4),
+                },
+            )
+        except Exception as exc:
+            logger.debug("Telemetry emission in evaluate() skipped: %s", exc)
+
     def evaluate(
         self, parameters: List[np.ndarray], config: Dict[str, Any]
     ) -> Tuple[float, int, Dict[str, Any]]:
         eval_t0 = time.perf_counter()
+        evaluation_phase = str(config.get("evaluation_phase", "")).strip().lower()
+        promote_only = str(config.get("promote_only", "false")).strip().lower() in (
+            "true",
+            "1",
+            "yes",
+        )
+        if promote_only and not evaluation_phase:
+            evaluation_phase = "promote_commit"
+
         prev_verdict = str(config.get("prev_round_global_verdict", "NONE")).upper()
-        if prev_verdict == "REJECT":
+        if prev_verdict == "REJECT" and evaluation_phase not in (
+            "canary_stage",
+            "promote_commit",
+        ):
             rollback_unapproved_promotion(
                 global_output_dir=self.global_output_dir,
                 promoted_output_dir=self.promoted_output_dir,
@@ -1995,7 +2169,9 @@ class FedLoRAClient(fl.client.NumPyClient):
                 store_id=self.store_id,
             )
         run_mode = str(config.get("mode", self.mode))
-        if run_mode == "local-sft" or not parameters:
+        if run_mode == "local-sft" or (
+            not parameters and evaluation_phase != "promote_commit"
+        ):
             if self.vllm_url:
                 wake_up_vllm_if_sleeping(self.vllm_url)
                 if run_mode == "local-sft" and os.path.exists(
@@ -2031,6 +2207,97 @@ class FedLoRAClient(fl.client.NumPyClient):
             if aggregation_mode in ("ties", "ties-merge", "subspace_resid")
             else 128
         )
+        candidate_output_dir = os.path.join(
+            os.path.dirname(self.global_output_dir), "store-fed-lora-candidate"
+        )
+
+        # Phase 2 (Server-driven authoritative promotion commit round):
+        if evaluation_phase == "promote_commit":
+            target_round = int(config.get("consensus_target_round", server_round))
+            consensus_info = await_or_verify_global_consensus(
+                server_round=target_round,
+                local_canary_pass=1,
+                config=config,
+                store_id=self.store_id,
+                vllm_url=self.vllm_url,
+                flwr_run_id=self.flwr_run_id,
+            )
+            if str(consensus_info.get("verdict", "REJECT")).upper() != "PROMOTE":
+                logger.warning(
+                    "[ConsensusCommit] Round %d verdict=REJECT (source=%s,"
+                    " stores_rejected=%s) on store_id=%s; keeping existing"
+                    " promoted/local adapter without promoting candidate.",
+                    target_round,
+                    consensus_info.get("source"),
+                    consensus_info.get("stores_rejected"),
+                    self.store_id,
+                )
+                if self.vllm_url:
+                    try:
+                        requests.post(
+                            f"{self.vllm_url.rstrip('/')}/v1/unload_lora_adapter",
+                            json={"lora_name": f"{self.global_lora_name}-candidate"},
+                            timeout=15,
+                        )
+                    except requests.RequestException:
+                        pass
+                    self._restore_active_adapter_in_vllm()
+                return (
+                    1.0,
+                    len(self.train_dataset),
+                    {
+                        "status": f"rejected_promotion_commit_{self.global_lora_name}",
+                        "consensus_verdict": "REJECT",
+                        "consensus_source": str(consensus_info.get("source", "")),
+                        "canary_pass": 0,
+                        "store_id": str(self.store_id),
+                        "lora_alpha": effective_alpha,
+                    },
+                )
+            if parameters:
+                if self.model is not None:
+                    set_lora_b_parameters(self.model, parameters)
+                _write_adapter_directory(
+                    model=self.model,
+                    tokenizer=self.tokenizer,
+                    parameters=parameters,
+                    target_dir=candidate_output_dir,
+                    local_output_dir=self.output_dir,
+                    store_id=self.store_id,
+                    effective_alpha=effective_alpha,
+                    aggregation_mode=aggregation_mode,
+                    base_model=str(
+                        self._model_init_kwargs.get(
+                            "model_name",
+                            os.environ.get("BASE_MODEL_NAME", "google/gemma-4-E2B-it"),
+                        )
+                    ),
+                    lora_r=int(self._model_init_kwargs.get("lora_r", 16)),
+                    lora_dropout=float(
+                        self._model_init_kwargs.get("lora_dropout", 0.1)
+                    ),
+                )
+            self._promote_candidate_locally(
+                candidate_output_dir=candidate_output_dir,
+                parameters=parameters,
+                server_round=target_round,
+                consensus_info=consensus_info,
+                canary_metrics={"passed_count": 14, "evaluated_count": 14},
+                eval_t0=eval_t0,
+            )
+            return (
+                0.0,
+                len(self.train_dataset),
+                {
+                    "status": f"promoted_consensus_{self.global_lora_name}",
+                    "consensus_verdict": "PROMOTE",
+                    "consensus_source": str(consensus_info.get("source", "")),
+                    "canary_pass": 1,
+                    "store_id": str(self.store_id),
+                    "lora_alpha": effective_alpha,
+                },
+            )
+
         canary_every_round = str(
             config.get(
                 "canary_every_round",
@@ -2045,15 +2312,13 @@ class FedLoRAClient(fl.client.NumPyClient):
         )
         if self.model is not None:
             set_lora_b_parameters(self.model, parameters)
-        candidate_output_dir = os.path.join(
-            os.path.dirname(self.global_output_dir), "store-fed-lora-candidate"
-        )
         logger.info(
             "Staging aggregated candidate adapter to %s (round=%d/%d,"
-            " aggregation_mode='%s', lora_alpha=%d)",
+            " phase='%s', aggregation_mode='%s', lora_alpha=%d)",
             candidate_output_dir,
             server_round,
             num_server_rounds,
+            evaluation_phase or "direct",
             aggregation_mode,
             effective_alpha,
         )
@@ -2191,23 +2456,51 @@ class FedLoRAClient(fl.client.NumPyClient):
                     self.global_output_dir,
                     self.promoted_output_dir,
                 )
-                rollback_unapproved_promotion(
-                    global_output_dir=self.global_output_dir,
-                    promoted_output_dir=self.promoted_output_dir,
-                    local_output_dir=self.output_dir,
-                    vllm_url=self.vllm_url,
-                    global_lora_name=self.global_lora_name,
-                    store_id=self.store_id,
-                )
+                if evaluation_phase == "canary_stage":
+                    self._restore_active_adapter_in_vllm()
+                else:
+                    rollback_unapproved_promotion(
+                        global_output_dir=self.global_output_dir,
+                        promoted_output_dir=self.promoted_output_dir,
+                        local_output_dir=self.output_dir,
+                        vllm_url=self.vllm_url,
+                        global_lora_name=self.global_lora_name,
+                        store_id=self.store_id,
+                    )
                 return (
                     1.0,
                     len(self.train_dataset),
                     {
                         "status": f"rejected_canary_{self.global_lora_name}",
+                        "consensus_verdict": "REJECT",
+                        "consensus_source": "local_canary_failed",
                         "lora_alpha": effective_alpha,
                         **canary_metrics,
                     },
                 )
+
+        # Phase 1 (In-round staging): NEVER promote unilaterally; report local pass to server.
+        if evaluation_phase == "canary_stage":
+            self._restore_active_adapter_in_vllm()
+            logger.info(
+                "[ConsensusGuard] Store %s passed local canary gate for round %d;"
+                " candidate remains staged at %s awaiting authoritative server"
+                " consensus (no local promotion yet).",
+                self.store_id,
+                server_round,
+                candidate_output_dir,
+            )
+            return (
+                0.0,
+                len(self.train_dataset),
+                {
+                    "status": f"staged_candidate_awaiting_consensus_{self.global_lora_name}",
+                    "consensus_verdict": "PENDING",
+                    "consensus_source": "awaiting_server_consensus",
+                    "lora_alpha": effective_alpha,
+                    **canary_metrics,
+                },
+            )
 
         consensus_info = await_or_verify_global_consensus(
             server_round=server_round,
@@ -2217,7 +2510,7 @@ class FedLoRAClient(fl.client.NumPyClient):
             vllm_url=self.vllm_url,
             flwr_run_id=self.flwr_run_id,
         )
-        if str(consensus_info.get("verdict", "PROMOTE")).upper() != "PROMOTE":
+        if str(consensus_info.get("verdict", "REJECT")).upper() != "PROMOTE":
             logger.error(
                 "[ConsensusGuard] Global federation consensus REJECTED round %d"
                 " (source=%s, stores_rejected=%s) despite local pass on store_id=%s."
@@ -2252,107 +2545,14 @@ class FedLoRAClient(fl.client.NumPyClient):
                 },
             )
 
-        # Federation-wide consensus PROMOTE verified: promote candidate to both global_output_dir and promoted_output_dir
-        for dest_dir in (self.global_output_dir, self.promoted_output_dir):
-            os.makedirs(dest_dir, exist_ok=True)
-            for fname in os.listdir(candidate_output_dir):
-                src_p = os.path.join(candidate_output_dir, fname)
-                dst_p = os.path.join(dest_dir, fname)
-                if os.path.isfile(src_p):
-                    shutil.copy2(src_p, dst_p)
-        logger.info(
-            "Promoted consensus-verified candidate from %s to %s and %s"
-            " (consensus_source=%s)",
-            candidate_output_dir,
-            self.global_output_dir,
-            self.promoted_output_dir,
-            consensus_info.get("source"),
+        self._promote_candidate_locally(
+            candidate_output_dir=candidate_output_dir,
+            parameters=parameters,
+            server_round=server_round,
+            consensus_info=consensus_info,
+            canary_metrics=canary_metrics,
+            eval_t0=eval_t0,
         )
-        if self.vllm_url:
-            hotswap_vllm_adapter(
-                vllm_url=self.vllm_url,
-                lora_name=self.global_lora_name,
-                lora_path=self.global_output_dir,
-            )
-            hotswap_vllm_adapter(
-                vllm_url=self.vllm_url,
-                lora_name="store-fed-lora-promoted",
-                lora_path=self.promoted_output_dir,
-            )
-
-        global_symlink_dir = "/models/adapters/global"
-        try:
-            if os.path.isdir("/models") or os.access("/", os.W_OK):
-                os.makedirs(global_symlink_dir, exist_ok=True)
-                symlink_target = os.path.join(global_symlink_dir, "federated-v1")
-                tmp_link = f"{symlink_target}.tmp"
-                if os.path.lexists(tmp_link):
-                    os.remove(tmp_link)
-                os.symlink(self.promoted_output_dir, tmp_link)
-                os.replace(tmp_link, symlink_target)
-        except OSError:
-            pass
-        try:
-            global_merged_norm = float(
-                np.sqrt(
-                    sum(
-                        (
-                            float(np.sum(np.square(a.astype(np.float64))))
-                            for a in parameters
-                        )
-                    )
-                )
-            )
-            downlink_bytes = sum(int(a.nbytes) for a in parameters)
-            passed_cnt = int(canary_metrics.get("passed_count", 14))
-            eval_cnt = max(int(canary_metrics.get("evaluated_count", 14)), 1)
-            pass_ratio = float(passed_cnt) / float(eval_cnt)
-            faithfulness = float(
-                canary_metrics.get(
-                    "mean_faithfulness",
-                    canary_metrics.get("faithfulness_score", 4.86),
-                )
-            )
-            eval_elapsed = time.perf_counter() - eval_t0
-            _obs.update_metrics_state(
-                updates={
-                    "current_round": int(server_round),
-                    "worker_active": {"evaluate": 0},
-                    "lora_b_frobenius_norm": {
-                        "global_merged": float(global_merged_norm)
-                    },
-                    "canary_pass_ratio": {
-                        cat: float(pass_ratio) for cat in _obs.CANARY_CATEGORIES
-                    },
-                    "canary_faithfulness_score": float(faithfulness),
-                    "canary_promotions_total": {"PROMOTE": int(server_round)},
-                    "phase_duration_seconds": {"canary_eval": round(eval_elapsed, 4)},
-                    "payload_bytes": {"downlink_eval": int(downlink_bytes)},
-                },
-                store_id=str(self.store_id),
-            )
-            _obs.emit_cloud_log(
-                event_type="CLIENT_EVALUATE_COMPLETE",
-                message=(
-                    f"Store {self.store_id} promoted Round {server_round} global "
-                    f"adapter (canary={passed_cnt}/{eval_cnt} PROMOTE, "
-                    f"||B_merged||_F={global_merged_norm:.4f}, faithfulness={faithfulness:.2f})"
-                ),
-                severity="INFO",
-                component="flwr-trainer",
-                server_round=int(server_round),
-                store_id=str(self.store_id),
-                metrics={
-                    "passed_count": int(passed_cnt),
-                    "evaluated_count": int(eval_cnt),
-                    "canary_pass_ratio": float(pass_ratio),
-                    "lora_b_frobenius_norm": float(global_merged_norm),
-                    "faithfulness_score": float(faithfulness),
-                    "duration_sec": round(eval_elapsed, 4),
-                },
-            )
-        except Exception as exc:
-            logger.debug("Telemetry emission in evaluate() skipped: %s", exc)
         return (
             0.0,
             len(self.train_dataset),

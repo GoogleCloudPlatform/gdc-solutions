@@ -12,8 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Flower SuperLink Internal LoadBalancer Service
-# Exposes FleetAPI (port 9092) and ExecAPI (port 9093) at static internal IP YOUR_SUPERLINK_ILB_IP
+# Flower SuperLink Internal LoadBalancer & ClusterIP Services
+# - flwr-superlink-service (Internal LoadBalancer at YOUR_SUPERLINK_ILB_IP):
+#   Exposes ONLY FleetAPI (port 9092) restricted to YOUR_STORE_CIDR for outbound
+#   SuperNode connections.
+# - flwr-server-service (ClusterIP):
+#   Exposes FleetAPI (port 9092) and Control/ExecAPI (port 9093) strictly inside
+#   the central GKE cluster for operator kubectl port-forward access.
 
 apiVersion: v1
 kind: Service
@@ -36,10 +41,6 @@ spec:
       port: 9092
       protocol: TCP
       targetPort: 9092
-    - name: exec-api
-      port: 9093
-      protocol: TCP
-      targetPort: 9093
   selector:
     app: flwr-superlink
   type: LoadBalancer
@@ -64,3 +65,4 @@ spec:
       targetPort: 9093
   selector:
     app: flwr-superlink
+  type: ClusterIP

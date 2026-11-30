@@ -13,13 +13,6 @@
 # limitations under the License.
 
 apiVersion: kustomize.config.k8s.io/v1beta1
-configMapGenerator:
-  - files:
-      - train.jsonl=data/train.jsonl
-    name: store-training-data
-    namespace: fed-lora-poc
-    options:
-      disableNameSuffixHash: true
 kind: Kustomization
 labels:
   - includeSelectors: false
@@ -37,13 +30,6 @@ patches:
       namespace: kube-system
       version: v1alpha1
   - patch: |-
-      - op: add
-        path: /spec/loadBalancerIP
-        value: YOUR_STORE_2_VLLM_LB_IP
-    target:
-      kind: Service
-      name: vllm-service
-  - patch: |-
       - op: replace
         path: /spec/template/spec/containers/0/env/1/value
         value: "2"
@@ -51,9 +37,6 @@ patches:
       kind: Deployment
       name: flwr-supernode
   - patch: |-
-      - op: replace
-        path: /spec/template/spec/initContainers/1/env/0/value
-        value: "2"
       - op: replace
         path: /spec/template/spec/containers/0/env/1/value
         value: "2"
@@ -68,14 +51,14 @@ patches:
         path: /data/fleet-wi-config.json
         value: |
           {
-            "type": "external_account",
             "audience": "identitynamespace:YOUR_PROJECT_ID.svc.id.goog:https://gkehub.googleapis.com/projects/YOUR_PROJECT_ID/locations/global/memberships/YOUR_STORE_2_CLUSTER",
-            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/YOUR_WORKLOAD_SA_NAME@YOUR_PROJECT_ID.iam.gserviceaccount.com:generateAccessToken",
-            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-            "token_url": "https://sts.googleapis.com/v1/token",
             "credential_source": {
               "file": "/var/run/secrets/tokens/gcp-ksa/token"
-            }
+            },
+            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/YOUR_EDGE_SA_NAME@YOUR_PROJECT_ID.iam.gserviceaccount.com:generateAccessToken",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": "https://sts.googleapis.com/v1/token",
+            "type": "external_account"
           }
     target:
       kind: ConfigMap

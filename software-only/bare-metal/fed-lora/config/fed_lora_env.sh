@@ -88,12 +88,12 @@ export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOU
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}}"
 export STORE1_PF_PORT="${STORE1_PF_PORT:-18001}"
 export STORE2_PF_PORT="${STORE2_PF_PORT:-18002}"
-export SUPERLINK_PF_PORT="${SUPERLINK_PF_PORT:-9093}"
+export SUPERLINK_PF_PORT="${SUPERLINK_PF_PORT:-19093}"
 
-# Ensure Kubernetes port-forwards (SuperLink :9093, Store 1 vLLM :18001, Store 2 vLLM :18002) are active on operator workstation
+# Ensure Kubernetes port-forwards (SuperLink ClusterIP ControlAPI :9093, Store 1 vLLM :18001, Store 2 vLLM :18002) are active on operator workstation
 ensure_k8s_port_forwards() {
   if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/${SUPERLINK_PF_PORT}" 2> /dev/null; then
-    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-superlink-service "${SUPERLINK_PF_PORT}:9093" > /dev/null 2>&1 &
+    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service "${SUPERLINK_PF_PORT}:9093" > /dev/null 2>&1 &
     sleep 1
   fi
   if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/${STORE1_PF_PORT}" 2> /dev/null; then
@@ -106,11 +106,11 @@ ensure_k8s_port_forwards() {
   fi
 }
 
-# Resolve target store VIP (YOUR_STORE_1_VLLM_LB_IP / YOUR_STORE_2_VLLM_LB_IP) to local Kubernetes port-forward URL
+# Resolve target store selector ("1"/"store-1" or "2"/"store-2") to local Kubernetes port-forward URL
 resolve_vllm_pf_url() {
-  local target_ip="$1"
+  local target_store="$1"
   local path="${2:-}"
-  if [[ ${target_ip} == *"${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"* ]]; then
+  if [[ ${target_store} == "2" || ${target_store} == *"store-2"* || ${target_store} == *"store2"* ]]; then
     ensure_k8s_port_forwards
     echo "http://127.0.0.1:${STORE2_PF_PORT}${path}"
   else

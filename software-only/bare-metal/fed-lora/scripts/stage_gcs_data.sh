@@ -18,7 +18,7 @@
 # ==============================================================================
 # Ensures gs://${GCS_BUCKET_NAME} exists for Flower SuperLink LoRA adapter
 # checkpoint staging. Edge store training datasets (train.jsonl) remain 100%
-# edge-local on Kubernetes ConfigMaps/PVCs and are never uploaded to GCS.
+# edge-local on store PVCs (staged out-of-band) and are never uploaded to GCS.
 # ==============================================================================
 set -o errexit
 set -o nounset

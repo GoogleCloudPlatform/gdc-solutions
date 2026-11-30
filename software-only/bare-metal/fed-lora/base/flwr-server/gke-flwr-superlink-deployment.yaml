@@ -14,7 +14,8 @@
 
 # Flower SuperLink Aggregator Deployment (Pre-Baked Image)
 # Cluster: YOUR_AGGREGATOR_CLUSTER (Namespace: fed-lora-aggregator)
-# Exposes FleetAPI (port 9092) and ExecAPI (port 9093) via Internal LoadBalancer (YOUR_SUPERLINK_ILB_IP)
+# Exposes FleetAPI (port 9092) via Internal LoadBalancer (YOUR_SUPERLINK_ILB_IP)
+# and Control/ExecAPI (port 9093) strictly via ClusterIP Service flwr-server-service.
 
 apiVersion: v1
 kind: Namespace
@@ -28,8 +29,12 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   annotations:
-    iam.gke.io/gcp-service-account: YOUR_WORKLOAD_SA_NAME@YOUR_PROJECT_ID.iam.gserviceaccount.com
-  name: default
+    iam.gke.io/gcp-service-account: YOUR_CENTRAL_SA_NAME@YOUR_PROJECT_ID.iam.gserviceaccount.com
+  labels:
+    app: flwr-superlink
+    app.kubernetes.io/component: aggregator
+    app.kubernetes.io/part-of: fed-lora-poc
+  name: fl-superlink
   namespace: fed-lora-aggregator
 ---
 apiVersion: apps/v1
@@ -125,6 +130,7 @@ spec:
             - mountPath: /etc/fed-lora-observability
               name: fed-lora-observability
               readOnly: true
+      serviceAccountName: fl-superlink
       volumes:
         - configMap:
             name: fed-lora-observability

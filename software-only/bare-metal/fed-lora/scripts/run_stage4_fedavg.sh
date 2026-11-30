@@ -18,17 +18,17 @@
 # ==============================================================================
 # Orchestrates Stage 4 Central Federated Averaging across Store 1 and Store 2
 # using the modern Flower Next-Gen Architecture (SuperLink & SuperNodes):
-#   1. Step 1/6: Verify `flwr-superlink` on GKE (YOUR_SUPERLINK_ILB_IP:9092,9093) and
-#      registered `flwr-supernode` daemons on Store 1 & Store 2.
+#   1. Step 1/6: Verify `flwr-superlink` on GKE (ILB FleetAPI :9092, ClusterIP
+#      ControlAPI :9093) and registered `flwr-supernode` daemons on Store 1 & 2.
 #   2. Step 2/6: Verify SuperNode health and registration status via Flower CLI:
-#      `flwr list-nodes --insecure YOUR_SUPERLINK_ILB_IP:9093`
-#   3. Step 3/6: Trigger Federated Round 1 centrally via Flower ExecAPI / Flower App:
+#      `flwr supernode list gke-superlink` (via port-forward to svc/flwr-server-service:9093)
+#   3. Step 3/6: Trigger Federated Round 1 centrally via Flower ControlAPI / Flower App:
 #      `flwr run apps/fed-lora gke-superlink --run-config mode="federated"`
 #      SuperLink coordinates FedAvg across lora_B weights and broadcasts global weights!
 #   4. Step 4/6: Verify global checkpoint archived to GCS:
 #      `gs://YOUR_GCS_BUCKET/checkpoints/round-1/lora_b_aggregated.npz`
-#   5. Step 5/6: Verify `store-fed-lora-round-1` adapter loaded into vLLM via
-#      `GET /v1/models` across both Store 1 (YOUR_STORE_1_VLLM_LB_IP) and Store 2 (YOUR_STORE_2_VLLM_LB_IP).
+#   5. Step 5/6: Verify `store-fed-lora-round-1` adapter loaded into ClusterIP vLLM via
+#      `GET /v1/models` across both Store 1 and Store 2.
 #   6. Step 6/6: Verify zero container restarts and GPU memory stability.
 #
 # Usage:
@@ -79,8 +79,6 @@ export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
 export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
 export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
 export SUPERLINK_IP="${SUPERLINK_IP:-${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}}"
 export SUPERLINK_EXEC_PORT="${SUPERLINK_EXEC_PORT:-9093}"
 export GLOBAL_LORA_NAME="${GLOBAL_LORA_NAME:-store-fed-lora-round-1}"
@@ -98,7 +96,7 @@ Usage: $0 [--dry-run] [--help]
 Orchestrates Stage 4 Central Federated Averaging (FedAvg) using Flower SuperLink:
   1. Verifies GKE SuperLink and edge SuperNodes
   2. Verifies SuperNode registration via 'flwr list-nodes'
-  3. Triggers Flower App centrally with mode='federated' via ExecAPI (${SUPERLINK_IP}:9093)
+  3. Triggers Flower App centrally with mode='federated' via ClusterIP ControlAPI (svc/flwr-server-service:9093)
   4. Verifies global checkpoint archived to GCS (round-1)
   5. Verifies 'store-fed-lora-round-1' loaded into vLLM via GET /v1/models
   6. Confirms zero pod restarts and memory stability
@@ -116,17 +114,16 @@ EOF
   esac
 done
 
-# Resilient HTTP GET for vLLM models (K8s Port-Forward -> Connect Gateway exec -> Direct HTTP)
+# Resilient HTTP GET for ClusterIP vLLM models (K8s Port-Forward -> Connect Gateway exec)
 vllm_http_get() {
-  local target_ip="$1"
+  local store_id="$1"
   local path="$2"
-  local url="http://${target_ip}:8000${path}"
   local resp=""
 
   # Tier 1: Local Kubernetes Port-Forward
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "${path}")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "${path}")
     if resp=$(curl -s --connect-timeout 2 "${pf_url}" 2> /dev/null) && [[ -n ${resp} ]]; then
       echo "${resp}"
       return 0
@@ -135,7 +132,7 @@ vllm_http_get() {
 
   # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
   local ctx="${STORE1_CONTEXT}"
-  if [[ ${target_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
+  if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
   local worker_deploy="flwr-trainer"
@@ -147,26 +144,19 @@ vllm_http_get() {
     echo "${resp}"
     return 0
   fi
-
-  # Tier 3: Direct HTTP (when running inside VPC)
-  if resp=$(curl -s --connect-timeout 2 "${url}" 2> /dev/null) && [[ -n ${resp} ]]; then
-    echo "${resp}"
-    return 0
-  fi
 }
 
-# Resilient HTTP POST for vLLM endpoints
+# Resilient HTTP POST for ClusterIP vLLM endpoints
 vllm_http_post() {
-  local target_ip="$1"
+  local store_id="$1"
   local path="$2"
   local payload="$3"
-  local url="http://${target_ip}:8000${path}"
   local resp=""
 
   # Tier 1: Local Kubernetes Port-Forward
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "${path}")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "${path}")
     if resp=$(curl -s --connect-timeout 2 -X POST "${pf_url}" -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
       echo "${resp}"
       return 0
@@ -175,7 +165,7 @@ vllm_http_post() {
 
   # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
   local ctx="${STORE1_CONTEXT}"
-  if [[ ${target_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
+  if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
   local worker_deploy="flwr-trainer"
@@ -185,12 +175,6 @@ vllm_http_post() {
   if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
     curl -s --connect-timeout 5 -X POST "http://vllm-service.fed-lora-poc.svc.cluster.local:8000${path}" \
     -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
-    echo "${resp}"
-    return 0
-  fi
-
-  # Tier 3: Direct HTTP (when running inside VPC)
-  if resp=$(curl -s --connect-timeout 2 -X POST "${url}" -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
     echo "${resp}"
     return 0
   fi
@@ -211,7 +195,7 @@ run_flwr_cmd() {
   # Tier 1: Local flwr CLI if installed and superlink is port-forwarded (127.0.0.1:19093)
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-superlink-service 19093:9093 > /dev/null 2>&1 &
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service 19093:9093 > /dev/null 2>&1 &
       sleep 2
     fi
     if timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
@@ -331,31 +315,31 @@ fi
 # ------------------------------------------------------------------------------
 log_info "[Step 5/6] Two-Phase Atomic Promotion: Promoting '${GLOBAL_LORA_NAME}' in vLLM on Store 1 & Store 2 (verdict=PROMOTE confirmed)..."
 
-STORE_IPS=("${STORE1_VLLM_LB_IP}" "${STORE2_VLLM_LB_IP}")
+STORE_IDS=("1" "2")
 STORE_LABELS=("Store 1 (YOUR_STORE_1_CLUSTER)" "Store 2 (YOUR_STORE_2_CLUSTER)")
 
 for i in 0 1; do
-  ip="${STORE_IPS[$i]}"
+  sid="${STORE_IDS[$i]}"
   label="${STORE_LABELS[$i]}"
 
   if [[ ${DRY_RUN} == "true" ]]; then
-    echo "[DRY-RUN] curl -s http://${ip}:8000/v1/models | grep -q \"${GLOBAL_LORA_NAME}\""
-    log_success "${label} (${ip}:8000): Adapter '${GLOBAL_LORA_NAME}' confirmed listed in /v1/models (DRY-RUN)."
+    echo "[DRY-RUN] GET /v1/models (Store ${sid} ClusterIP vllm-service:8000) | grep -q \"${GLOBAL_LORA_NAME}\""
+    log_success "${label} (ClusterIP vllm-service:8000): Adapter '${GLOBAL_LORA_NAME}' confirmed listed in /v1/models (DRY-RUN)."
     continue
   fi
 
-  vllm_http_post "${ip}" "/wake_up" '{"tags": ["weights", "kv_cache"]}' > /dev/null 2>&1 || true
+  vllm_http_post "${sid}" "/wake_up" '{"tags": ["weights", "kv_cache"]}' > /dev/null 2>&1 || true
   # Unload any active local or stale in-memory adapters first so vLLM's LoRA slot is free and reloads fresh weights from /mnt/models
   for local_slot in "store1-local-adapter" "store2-local-adapter" "store-lora-adapter" "${GLOBAL_LORA_NAME}-candidate" "${GLOBAL_LORA_NAME}"; do
-    vllm_http_post "${ip}" "/v1/unload_lora_adapter" \
+    vllm_http_post "${sid}" "/v1/unload_lora_adapter" \
       "{\"lora_name\": \"${local_slot}\"}" > /dev/null 2>&1 || true
   done
-  vllm_http_post "${ip}" "/v1/load_lora_adapter" \
+  vllm_http_post "${sid}" "/v1/load_lora_adapter" \
     "{\"lora_name\": \"${GLOBAL_LORA_NAME}\", \"lora_path\": \"/mnt/models/${GLOBAL_LORA_NAME}\"}" > /dev/null 2>&1 || true
 
   listed="false"
   for _ in $(seq 1 15); do
-    models_json=$(vllm_http_get "${ip}" "/v1/models" || true)
+    models_json=$(vllm_http_get "${sid}" "/v1/models" || true)
     if echo "${models_json}" | grep -q "\"id\":\"${GLOBAL_LORA_NAME}\""; then
       listed="true"
       break
@@ -366,9 +350,9 @@ for i in 0 1; do
     sleep 2
   done
   if [[ ${listed} == "true" ]]; then
-    log_success "${label} (${ip}:8000): Promoted and verified global adapter '${GLOBAL_LORA_NAME}' is actively listed in GET /v1/models."
+    log_success "${label} (ClusterIP vllm-service:8000): Promoted and verified global adapter '${GLOBAL_LORA_NAME}' is actively listed in GET /v1/models."
   else
-    log_error "${label} (${ip}:8000): Adapter '${GLOBAL_LORA_NAME}' was NOT found in GET /v1/models response!"
+    log_error "${label} (ClusterIP vllm-service:8000): Adapter '${GLOBAL_LORA_NAME}' was NOT found in GET /v1/models response!"
     exit 1
   fi
 done

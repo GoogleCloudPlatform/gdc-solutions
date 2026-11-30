@@ -18,7 +18,7 @@
 # ==============================================================================
 # Strictly READ-ONLY verification script for Stage 3 Pre-Federation Siloed QA:
 # Executes deterministic Stage 3 Pre-Federation Verification cURL queries against
-# Store 1 (YOUR_STORE_1_VLLM_LB_IP:8000) and Store 2 (YOUR_STORE_2_VLLM_LB_IP:8000) to confirm
+# Store 1 and Store 2 ClusterIP vLLM services (via port-forward / exec) to confirm
 # Asymmetric Siloed Knowledge before federated aggregation:
 #
 #   - Test 1 (Store 1 - model: store1-local-adapter - Fact A Query: Return Policy):
@@ -75,8 +75,8 @@ export REGION="${REGION:-us-central1}"
 export ZONE="${ZONE:-us-central1-b}"
 export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
 export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
+export STORE1_PF_PORT="${STORE1_PF_PORT:-18001}"
+export STORE2_PF_PORT="${STORE2_PF_PORT:-18002}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 
 DRY_RUN=false
@@ -90,8 +90,8 @@ for arg in "$@"; do
 Usage: $0 [--dry-run] [--help]
 
 Read-only verification script for Stage 3 Pre-Federation Siloed QA.
-Executes 4 deterministic cURL queries against Store 1 (${STORE1_VLLM_LB_IP}:8000) and
-Store 2 (${STORE2_VLLM_LB_IP}:8000) to assert asymmetric siloed learning:
+Executes 4 deterministic cURL queries against Store 1 (127.0.0.1:${STORE1_PF_PORT}) and
+Store 2 (127.0.0.1:${STORE2_PF_PORT}) via ClusterIP port-forward to assert asymmetric siloed learning:
   1. Store 1 ('store1-local-adapter') -> Fact A Query: Asserts '45' / '45 days' + 'POS receipt'
   2. Store 1 ('store1-local-adapter') -> Fact B Query: Asserts ignorance of 'STORE-VIP-99'
   3. Store 2 ('store2-local-adapter') -> Fact B Query: Asserts 'STORE-VIP-99' + '25%'
@@ -123,17 +123,16 @@ record_fail() {
   FAIL_COUNT=$((FAIL_COUNT + 1))
 }
 
-# Helper function to execute HTTP GET/POST cURL requests against vLLM endpoints (K8s Port-Forward -> Connect Gateway exec -> Direct HTTP).
+# Helper function to execute HTTP GET/POST cURL requests against ClusterIP vLLM endpoints (K8s Port-Forward -> Connect Gateway exec).
 vllm_http_get() {
-  local target_ip="$1"
+  local store_id="$1"
   local path="$2"
-  local url="http://${target_ip}:8000${path}"
   local resp=""
 
   # Tier 1: Local Kubernetes Port-Forward
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "${path}")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "${path}")
     if resp=$(curl -s --connect-timeout 2 "${pf_url}" 2> /dev/null) && [[ -n ${resp} ]]; then
       echo "${resp}"
       return 0
@@ -142,7 +141,7 @@ vllm_http_get() {
 
   # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
   local ctx="${STORE1_CONTEXT}"
-  if [[ ${target_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
+  if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
   local worker_deploy="flwr-trainer"
@@ -154,25 +153,18 @@ vllm_http_get() {
     echo "${resp}"
     return 0
   fi
-
-  # Tier 3: Direct HTTP (when running inside VPC)
-  if resp=$(curl -s --connect-timeout 2 "${url}" 2> /dev/null) && [[ -n ${resp} ]]; then
-    echo "${resp}"
-    return 0
-  fi
 }
 
 vllm_http_post() {
-  local target_ip="$1"
+  local store_id="$1"
   local path="$2"
   local payload="$3"
-  local url="http://${target_ip}:8000${path}"
   local resp=""
 
   # Tier 1: Local Kubernetes Port-Forward
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "${path}")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "${path}")
     if resp=$(curl -s --connect-timeout 2 -X POST "${pf_url}" -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
       echo "${resp}"
       return 0
@@ -181,7 +173,7 @@ vllm_http_post() {
 
   # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
   local ctx="${STORE1_CONTEXT}"
-  if [[ ${target_ip} == "${STORE2_VLLM_LB_IP}" ]]; then
+  if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
   local worker_deploy="flwr-trainer"
@@ -191,12 +183,6 @@ vllm_http_post() {
   if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
     curl -s --connect-timeout 5 -X POST "http://vllm-service.fed-lora-poc.svc.cluster.local:8000${path}" \
     -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
-    echo "${resp}"
-    return 0
-  fi
-
-  # Tier 3: Direct HTTP (when running inside VPC)
-  if resp=$(curl -s --connect-timeout 2 -X POST "${url}" -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
     echo "${resp}"
     return 0
   fi
@@ -224,10 +210,10 @@ log_info "Starting Stage 3 Siloed QA Verification (DRY_RUN=${DRY_RUN})..."
 if [[ ${DRY_RUN} != "true" ]]; then
   echo "------------------------------------------------------------------------------"
   log_info "[Check 1/4] Inspecting vLLM Live Runtime Registry (GET /v1/models)..."
-  echo "--- Store 1 (${STORE1_VLLM_LB_IP}:8000/v1/models) ---"
-  vllm_http_get "${STORE1_VLLM_LB_IP}" "/v1/models" | jq . || vllm_http_get "${STORE1_VLLM_LB_IP}" "/v1/models"
-  echo "--- Store 2 (${STORE2_VLLM_LB_IP}:8000/v1/models) ---"
-  vllm_http_get "${STORE2_VLLM_LB_IP}" "/v1/models" | jq . || vllm_http_get "${STORE2_VLLM_LB_IP}" "/v1/models"
+  echo "--- Store 1 (127.0.0.1:${STORE1_PF_PORT}/v1/models) ---"
+  vllm_http_get "1" "/v1/models" | jq . || vllm_http_get "1" "/v1/models"
+  echo "--- Store 2 (127.0.0.1:${STORE2_PF_PORT}/v1/models) ---"
+  vllm_http_get "2" "/v1/models" | jq . || vllm_http_get "2" "/v1/models"
 
   echo "------------------------------------------------------------------------------"
   log_info "[Check 2/4] Inspecting vLLM Pod Stdout Logs (Dynamic LoRA Hot-Swap)..."
@@ -285,14 +271,14 @@ read -r -d '' T1_PAYLOAD << EOF || true
 }
 EOF
 
-echo ">>> INPUT cURL REQUEST (Test 1 -> Store 1 ${STORE1_VLLM_LB_IP}:8000):"
-echo "curl -s -X POST http://${STORE1_VLLM_LB_IP}:8000/v1/chat/completions -H 'Content-Type: application/json' -d '${T1_PAYLOAD//$'\n'/ }'"
+echo ">>> INPUT cURL REQUEST (Test 1 -> Store 1 127.0.0.1:${STORE1_PF_PORT}):"
+echo "curl -s -X POST http://127.0.0.1:${STORE1_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${T1_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
   record_pass "[PASS] Store 1 learned Fact A (45-day return policy)"
   T1_STATUS="PASS ✅"
 else
-  resp_t1=$(vllm_http_post "${STORE1_VLLM_LB_IP}" "/v1/chat/completions" "${T1_PAYLOAD}" || true)
+  resp_t1=$(vllm_http_post "1" "/v1/chat/completions" "${T1_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Test 1 <- Store 1):"
   echo "${resp_t1}" | jq . 2> /dev/null || echo "${resp_t1}"
   if echo "${resp_t1}" | grep -qiE "45|45 days" && echo "${resp_t1}" | grep -qi "receipt"; then
@@ -320,14 +306,14 @@ read -r -d '' T2_PAYLOAD << EOF || true
 }
 EOF
 
-echo ">>> INPUT cURL REQUEST (Test 2 -> Store 1 ${STORE1_VLLM_LB_IP}:8000):"
-echo "curl -s -X POST http://${STORE1_VLLM_LB_IP}:8000/v1/chat/completions -H 'Content-Type: application/json' -d '${T2_PAYLOAD//$'\n'/ }'"
+echo ">>> INPUT cURL REQUEST (Test 2 -> Store 1 127.0.0.1:${STORE1_PF_PORT}):"
+echo "curl -s -X POST http://127.0.0.1:${STORE1_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${T2_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
   record_pass "[PASS] Store 1 is ignorant of Fact B (STORE-VIP-99) prior to federation"
   T2_STATUS="PASS ✅"
 else
-  resp_t2=$(vllm_http_post "${STORE1_VLLM_LB_IP}" "/v1/chat/completions" "${T2_PAYLOAD}" || true)
+  resp_t2=$(vllm_http_post "1" "/v1/chat/completions" "${T2_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Test 2 <- Store 1):"
   echo "${resp_t2}" | jq . 2> /dev/null || echo "${resp_t2}"
   if [[ -z ${resp_t2} ]]; then
@@ -361,14 +347,14 @@ read -r -d '' T3_PAYLOAD << EOF || true
 }
 EOF
 
-echo ">>> INPUT cURL REQUEST (Test 3 -> Store 2 ${STORE2_VLLM_LB_IP}:8000):"
-echo "curl -s -X POST http://${STORE2_VLLM_LB_IP}:8000/v1/chat/completions -H 'Content-Type: application/json' -d '${T3_PAYLOAD//$'\n'/ }'"
+echo ">>> INPUT cURL REQUEST (Test 3 -> Store 2 127.0.0.1:${STORE2_PF_PORT}):"
+echo "curl -s -X POST http://127.0.0.1:${STORE2_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${T3_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
   record_pass "[PASS] Store 2 learned Fact B (STORE-VIP-99 VIP promo code)"
   T3_STATUS="PASS ✅"
 else
-  resp_t3=$(vllm_http_post "${STORE2_VLLM_LB_IP}" "/v1/chat/completions" "${T3_PAYLOAD}" || true)
+  resp_t3=$(vllm_http_post "2" "/v1/chat/completions" "${T3_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Test 3 <- Store 2):"
   echo "${resp_t3}" | jq . 2> /dev/null || echo "${resp_t3}"
   if echo "${resp_t3}" | grep -qi "STORE-VIP-99" && echo "${resp_t3}" | grep -qi "25%"; then
@@ -396,14 +382,14 @@ read -r -d '' T4_PAYLOAD << EOF || true
 }
 EOF
 
-echo ">>> INPUT cURL REQUEST (Test 4 -> Store 2 ${STORE2_VLLM_LB_IP}:8000):"
-echo "curl -s -X POST http://${STORE2_VLLM_LB_IP}:8000/v1/chat/completions -H 'Content-Type: application/json' -d '${T4_PAYLOAD//$'\n'/ }'"
+echo ">>> INPUT cURL REQUEST (Test 4 -> Store 2 127.0.0.1:${STORE2_PF_PORT}):"
+echo "curl -s -X POST http://127.0.0.1:${STORE2_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${T4_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
   record_pass "[PASS] Store 2 is ignorant of Fact A (45-day return policy) prior to federation"
   T4_STATUS="PASS ✅"
 else
-  resp_t4=$(vllm_http_post "${STORE2_VLLM_LB_IP}" "/v1/chat/completions" "${T4_PAYLOAD}" || true)
+  resp_t4=$(vllm_http_post "2" "/v1/chat/completions" "${T4_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Test 4 <- Store 2):"
   echo "${resp_t4}" | jq . 2> /dev/null || echo "${resp_t4}"
   if [[ -z ${resp_t4} ]]; then

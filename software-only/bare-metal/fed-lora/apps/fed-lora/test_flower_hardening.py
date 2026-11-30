@@ -351,9 +351,9 @@ class DummyToyCausalLM(torch.nn.Module):
 class FlowerHardeningTest(unittest.TestCase):
 
     def test_h1_dataset_hygiene_and_poison_removal(self):
-        """Verifies store1 and store2 JSONL datasets have 50 examples, zero poisoned targets, and zero C4/C6 contamination."""
-        store1_path = os.path.join(THIS_DIR, "../../overlays/store-1/data/train.jsonl")
-        store2_path = os.path.join(THIS_DIR, "../../overlays/store-2/data/train.jsonl")
+        """Verifies store1 and store2 sample JSONL datasets have 50 examples, zero poisoned targets, and zero C4/C6 contamination."""
+        store1_path = os.path.join(THIS_DIR, "../../samples/store-1/train.jsonl")
+        store2_path = os.path.join(THIS_DIR, "../../samples/store-2/train.jsonl")
         self.assertTrue(os.path.exists(store1_path))
         self.assertTrue(os.path.exists(store2_path))
 
@@ -599,7 +599,12 @@ class FlowerHardeningTest(unittest.TestCase):
             )
             _, _, metrics = client.evaluate(
                 [np.ones((4, 4), dtype=np.float32)],
-                {"aggregation_mode": "ties", "lora_alpha": 64, "canary_gate": False},
+                {
+                    "aggregation_mode": "ties",
+                    "lora_alpha": 64,
+                    "canary_gate": False,
+                    "global_consensus_verdict": "PROMOTE",
+                },
             )
             self.assertEqual(metrics["lora_alpha"], 64)
             cfg_path = os.path.join(tmpdir, "global/adapter_config.json")
@@ -1096,12 +1101,22 @@ class FlowerHardeningTest(unittest.TestCase):
         self.assertIn("aggregation_session_id", server_text)
 
     def test_overlay_dataset_copies_byte_identical(self):
-        """Verifies overlays/store-{1,2}/data/train.jsonl match v2.1.12 SHA-256 and FleetPackage ConfigMap/store-training-data, and obsolete data/ & clusters/ are absent."""
+        """Verifies sample datasets live under samples/ (outside overlays/ and FleetPackage) with zero train.jsonl in rendered manifests."""
         repo_root = os.path.abspath(os.path.join(THIS_DIR, "..", ".."))
-        s1_src = os.path.join(repo_root, "overlays", "store-1", "data", "train.jsonl")
-        s2_src = os.path.join(repo_root, "overlays", "store-2", "data", "train.jsonl")
+        s1_src = os.path.join(repo_root, "samples", "store-1", "train.jsonl")
+        s2_src = os.path.join(repo_root, "samples", "store-2", "train.jsonl")
         self.assertTrue(os.path.exists(s1_src))
         self.assertTrue(os.path.exists(s2_src))
+        self.assertFalse(
+            os.path.exists(
+                os.path.join(repo_root, "overlays", "store-1", "data", "train.jsonl")
+            )
+        )
+        self.assertFalse(
+            os.path.exists(
+                os.path.join(repo_root, "overlays", "store-2", "data", "train.jsonl")
+            )
+        )
         self.assertFalse(os.path.exists(os.path.join(repo_root, "data")))
         self.assertFalse(os.path.exists(os.path.join(repo_root, "clusters")))
 
@@ -1118,18 +1133,16 @@ class FlowerHardeningTest(unittest.TestCase):
             hashlib.sha256(s2_bytes).hexdigest(),
             "96b8baf491d2f4106f7778afb798f7a0a800227e4a8ae1a0b43aa6286189e998",
         )
-        s1_manifest = os.path.join(
-            repo_root, "fleet-package", "environments", "store-1", "manifests.yaml"
-        )
-        s2_manifest = os.path.join(
-            repo_root, "fleet-package", "environments", "store-2", "manifests.yaml"
-        )
-        with open(s1_manifest, "r", encoding="utf-8") as fm1:
-            m1_text = fm1.read()
-        with open(s2_manifest, "r", encoding="utf-8") as fm2:
-            m2_text = fm2.read()
-        self.assertIn(s1_bytes.decode("utf-8").splitlines()[0], m1_text)
-        self.assertIn(s2_bytes.decode("utf-8").splitlines()[0], m2_text)
+        for env_name in ("store-1", "store-2", "central-aggregator"):
+            env_manifest = os.path.join(
+                repo_root, "fleet-package", "environments", env_name, "manifests.yaml"
+            )
+            with open(env_manifest, "r", encoding="utf-8") as fm:
+                m_text = fm.read()
+            self.assertNotIn("train.jsonl", m_text)
+            self.assertNotIn("store-training-data", m_text)
+            self.assertNotIn(s1_bytes.decode("utf-8").splitlines()[0], m_text)
+            self.assertNotIn(s2_bytes.decode("utf-8").splitlines()[0], m_text)
 
     def test_local_dataset_path_no_gcs_client_constructed(self):
         """Verifies pyproject.toml dataset-path default is local and clientapp reads local paths without constructing storage.Client."""
@@ -1145,9 +1158,7 @@ class FlowerHardeningTest(unittest.TestCase):
         self.assertNotIn("gs://YOUR_GCS_BUCKET/edge-data", pyproject_text)
 
         repo_root = os.path.abspath(os.path.join(THIS_DIR, "..", ".."))
-        sample_jsonl = os.path.join(
-            repo_root, "overlays", "store-1", "data", "train.jsonl"
-        )
+        sample_jsonl = os.path.join(repo_root, "samples", "store-1", "train.jsonl")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             store_dir = os.path.join(tmpdir, "store-1")
@@ -1704,35 +1715,23 @@ class FlowerHardeningTest(unittest.TestCase):
             self.assertEqual(metrics["consensus_verdict"], "PROMOTE")
 
     def test_f18_ignore_stale_consensus_verdicts(self):
-        """Verifies await_or_verify_global_consensus ignores stale cross-run consensus_verdict.json and peer receipts with mismatched flwr_run_id."""
+        """Verifies await_or_verify_global_consensus ignores stale cross-run consensus_verdict.json, fails closed on timeout, and writes zero peer receipts."""
         with tempfile.TemporaryDirectory() as tmpdir:
             round1_dir = os.path.join(tmpdir, "round-1")
             cand1_dir = os.path.join(tmpdir, "candidate", "round-1")
             os.makedirs(round1_dir, exist_ok=True)
             os.makedirs(cand1_dir, exist_ok=True)
 
-            # Write stale REJECT verdict and stale peer receipt from an older Flower run
+            # Write stale PROMOTE verdict from an older Flower run -> must be ignored and FAIL CLOSED
             verdict_file = os.path.join(round1_dir, "consensus_verdict.json")
             with open(verdict_file, "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "flwr_run_id": "run-old-100",
                         "round": 1,
-                        "verdict": "REJECT",
-                        "stores_passed": ["1"],
-                        "stores_rejected": ["2"],
-                    },
-                    f,
-                )
-            peer_file = os.path.join(cand1_dir, "store-2-canary.json")
-            with open(peer_file, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "flwr_run_id": "run-old-100",
-                        "round": 1,
-                        "store_id": "2",
-                        "canary_pass": 0,
-                        "verdict": "REJECT",
+                        "verdict": "PROMOTE",
+                        "stores_passed": ["1", "2"],
+                        "stores_rejected": [],
                     },
                     f,
                 )
@@ -1747,13 +1746,12 @@ class FlowerHardeningTest(unittest.TestCase):
                 store_id="1",
                 flwr_run_id="run-new-200",
             )
-            self.assertEqual(res_stale["verdict"], "PROMOTE")
-            self.assertEqual(res_stale["source"], "bounded_fallback_local_pass")
-
-            own_receipt = os.path.join(cand1_dir, "store-1-canary.json")
-            with open(own_receipt, "r", encoding="utf-8") as f:
-                receipt_doc = json.load(f)
-            self.assertEqual(receipt_doc["flwr_run_id"], "run-new-200")
+            self.assertEqual(res_stale["verdict"], "REJECT")
+            self.assertEqual(res_stale["source"], "consensus_timeout_fail_closed")
+            self.assertFalse(
+                os.path.exists(os.path.join(cand1_dir, "store-1-canary.json")),
+                "Edge trainer must not write client peer receipts to GCS",
+            )
 
             # Matching flwr_run_id REJECT verdict IS enforced immediately
             with open(verdict_file, "w", encoding="utf-8") as f:
@@ -1779,6 +1777,32 @@ class FlowerHardeningTest(unittest.TestCase):
             )
             self.assertEqual(res_match["verdict"], "REJECT")
             self.assertEqual(res_match["source"], "gcs_server_consensus")
+
+            # Matching flwr_run_id PROMOTE verdict with empty stores_rejected IS honored
+            with open(verdict_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "flwr_run_id": "run-new-200",
+                        "round": 1,
+                        "verdict": "PROMOTE",
+                        "stores_passed": ["1", "2", "3"],
+                        "stores_rejected": [],
+                    },
+                    f,
+                )
+            res_promote = clientapp.await_or_verify_global_consensus(
+                server_round=1,
+                local_canary_pass=1,
+                config={
+                    "gcs_bucket_prefix": tmpdir,
+                    "consensus_poll_timeout_sec": 0.0,
+                },
+                store_id="3",
+                flwr_run_id="run-new-200",
+            )
+            self.assertEqual(res_promote["verdict"], "PROMOTE")
+            self.assertEqual(res_promote["source"], "gcs_server_consensus")
+            self.assertEqual(res_promote["stores_passed"], ["1", "2", "3"])
 
         # Verify server_fn propagates context.run_id into evaluate_config
         ctxt = Context(
@@ -1884,14 +1908,15 @@ class FlowerHardeningTest(unittest.TestCase):
 
         stage2_script = os.path.join(SCRIPTS_DIR, "run_stage2_local_sft.sh")
         s1_data_path = os.path.abspath(
-            os.path.join(THIS_DIR, "../../overlays/store-1/data/train.jsonl")
+            os.path.join(THIS_DIR, "../../samples/store-1/train.jsonl")
         )
         with open(s1_data_path, "rb") as f:
             s1_sha = hashlib.sha256(f.read()).hexdigest()
 
-        with tempfile.TemporaryDirectory() as tmpdir, socket.socket(
-            socket.AF_INET, socket.SOCK_STREAM
-        ) as listener:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+        ):
             listener.bind(("127.0.0.1", 0))
             listener.listen(64)
             local_port = listener.getsockname()[1]
@@ -2048,6 +2073,438 @@ class FlowerHardeningTest(unittest.TestCase):
                 os.path.exists(temp_cfg_path),
                 "Temporary TOML run-config file must be cleaned up on script exit",
             )
+
+    def test_a5_server_driven_two_phase_consensus_fail_closed_and_n_store(self):
+        """Verifies A5: fail-closed timeout, canary_stage never promotes, and N=3 store server-driven promote_commit round."""
+        from flwr.common import EvaluateRes
+        from flwr.server.client_proxy import ClientProxy
+
+        ctxt = Context(
+            run_id=55555,
+            node_id=0,
+            node_config={},
+            state=None,
+            run_config={"mode": "federated", "num-server-rounds": 2, "min-clients": 3},
+        )
+        comps = serverapp.server_fn(ctxt)
+        strat = comps.strategy
+        self.assertEqual(comps.config.num_rounds, 3)
+        self.assertEqual(strat.num_training_rounds, 2)
+        self.assertFalse(strat.is_promotion_commit_round(1))
+        self.assertFalse(strat.is_promotion_commit_round(2))
+        self.assertTrue(strat.is_promotion_commit_round(3))
+
+        # Build 3 mock clients (N=3 stores, no hardcoded 2-store assumption)
+        proxies = []
+        for sid in ("1", "2", "3"):
+            cp = MagicMock(spec=ClientProxy)
+            cp.cid = f"store-{sid}"
+            proxies.append(cp)
+
+        cm = MagicMock()
+        cm.num_available.return_value = 3
+        cm.sample.return_value = proxies
+
+        # Training round 2 configure_evaluate sends evaluation_phase="canary_stage"
+        eval_ins_r2 = strat.configure_evaluate(
+            2, ndarrays_to_parameters([np.ones((4, 4), dtype=np.float32)]), cm
+        )
+        self.assertEqual(len(eval_ins_r2), 3)
+        for _, ins in eval_ins_r2:
+            self.assertEqual(ins.config["evaluation_phase"], "canary_stage")
+            self.assertFalse(ins.config["promote_only"])
+
+        # During canary_stage, passing locally MUST NOT promote to promoted_dir or global_dir
+        model = DummyToyCausalLM()
+        tokenizer = MagicMock()
+        tokenizer.save_pretrained = lambda d: None
+        with tempfile.TemporaryDirectory() as tmpdir:
+            global_dir = os.path.join(tmpdir, "store-fed-lora-round-1")
+            promoted_dir = os.path.join(tmpdir, "store-fed-lora-promoted")
+            candidate_dir = os.path.join(tmpdir, "store-fed-lora-candidate")
+            client = clientapp.FedLoRAClient(
+                model=model,
+                tokenizer=tokenizer,
+                train_dataset=[1, 2],
+                output_dir=os.path.join(tmpdir, "local"),
+                global_output_dir=global_dir,
+                vllm_url="",
+                store_id="3",
+                mode="federated",
+                flwr_run_id="55555",
+            )
+            loss_s, _, m_s = client.evaluate(
+                [np.ones((4, 4), dtype=np.float32)],
+                {
+                    "server_round": 2,
+                    "num_server_rounds": 2,
+                    "evaluation_phase": "canary_stage",
+                    "canary_gate": False,
+                },
+            )
+            self.assertEqual(loss_s, 0.0)
+            self.assertEqual(m_s["canary_pass"], 1)
+            self.assertEqual(m_s["consensus_verdict"], "PENDING")
+            self.assertTrue(
+                os.path.exists(os.path.join(candidate_dir, "adapter_config.json"))
+            )
+            self.assertFalse(os.path.exists(promoted_dir))
+            self.assertFalse(os.path.exists(global_dir))
+
+            # Direct evaluate without any server verdict fails closed (no promotion)
+            loss_fc, _, m_fc = client.evaluate(
+                [np.ones((4, 4), dtype=np.float32)],
+                {
+                    "server_round": 2,
+                    "canary_gate": False,
+                    "gcs_bucket_prefix": tmpdir,
+                    "consensus_poll_timeout_sec": 0.0,
+                },
+            )
+            self.assertEqual(loss_fc, 1.0)
+            self.assertEqual(m_fc["consensus_verdict"], "REJECT")
+            self.assertEqual(m_fc["consensus_source"], "consensus_timeout_fail_closed")
+            self.assertFalse(os.path.exists(promoted_dir))
+
+            # Case A: Store 3 fails (2/3 pass) -> server verdict REJECT -> promote_commit does NOT promote
+            eval_results_reject = [
+                (
+                    proxies[0],
+                    EvaluateRes(
+                        status=Status(code=Code.OK, message="ok"),
+                        loss=0.0,
+                        num_examples=10,
+                        metrics={"store_id": "1", "canary_pass": 1},
+                    ),
+                ),
+                (
+                    proxies[1],
+                    EvaluateRes(
+                        status=Status(code=Code.OK, message="ok"),
+                        loss=0.0,
+                        num_examples=10,
+                        metrics={"store_id": "2", "canary_pass": 1},
+                    ),
+                ),
+                (
+                    proxies[2],
+                    EvaluateRes(
+                        status=Status(code=Code.OK, message="ok"),
+                        loss=1.0,
+                        num_examples=10,
+                        metrics={"store_id": "3", "canary_pass": 0},
+                    ),
+                ),
+            ]
+            _, agg_rej = strat.aggregate_evaluate(2, eval_results_reject, [])
+            self.assertEqual(agg_rej["verdict"], "REJECT")
+            self.assertEqual(
+                strat.configure_fit(
+                    3, ndarrays_to_parameters([np.ones((4, 4), dtype=np.float32)]), cm
+                ),
+                [],
+            )
+            commit_rej = strat.configure_evaluate(
+                3, ndarrays_to_parameters([np.ones((4, 4), dtype=np.float32)]), cm
+            )
+            self.assertEqual(
+                commit_rej[0][1].config["evaluation_phase"], "promote_commit"
+            )
+            self.assertEqual(
+                commit_rej[0][1].config["global_consensus_verdict"], "REJECT"
+            )
+            loss_cr, _, m_cr = client.evaluate(
+                [np.ones((4, 4), dtype=np.float32)], dict(commit_rej[0][1].config)
+            )
+            self.assertEqual(loss_cr, 1.0)
+            self.assertEqual(m_cr["consensus_verdict"], "REJECT")
+            self.assertFalse(os.path.exists(promoted_dir))
+
+            # Case B: All 3/3 stores pass -> server verdict PROMOTE -> promote_commit promotes atomically
+            eval_results_pass = [
+                (
+                    proxies[i],
+                    EvaluateRes(
+                        status=Status(code=Code.OK, message="ok"),
+                        loss=0.0,
+                        num_examples=10,
+                        metrics={"store_id": str(i + 1), "canary_pass": 1},
+                    ),
+                )
+                for i in range(3)
+            ]
+            strat.current_global = [np.full((4, 4), 2.0, dtype=np.float32)]
+            _, agg_ok = strat.aggregate_evaluate(2, eval_results_pass, [])
+            self.assertEqual(agg_ok["verdict"], "PROMOTE")
+            commit_ok = strat.configure_evaluate(
+                3, ndarrays_to_parameters([np.ones((4, 4), dtype=np.float32)]), cm
+            )
+            self.assertEqual(
+                commit_ok[0][1].config["global_consensus_verdict"], "PROMOTE"
+            )
+            loss_cp, _, m_cp = client.evaluate(
+                parameters_to_ndarrays(commit_ok[0][1].parameters),
+                dict(commit_ok[0][1].config),
+            )
+            self.assertEqual(loss_cp, 0.0)
+            self.assertEqual(m_cp["consensus_verdict"], "PROMOTE")
+            self.assertTrue(
+                os.path.exists(os.path.join(promoted_dir, "adapter_config.json"))
+            )
+            self.assertTrue(
+                os.path.exists(os.path.join(global_dir, "adapter_config.json"))
+            )
+            _, agg_commit = strat.aggregate_evaluate(
+                3,
+                [
+                    (
+                        proxies[i],
+                        EvaluateRes(
+                            status=Status(code=Code.OK, message="ok"),
+                            loss=0.0,
+                            num_examples=10,
+                            metrics={
+                                "store_id": str(i + 1),
+                                "consensus_verdict": "PROMOTE",
+                                "status": "promoted_consensus_store-fed-lora-round-1",
+                            },
+                        ),
+                    )
+                    for i in range(3)
+                ],
+                [],
+            )
+            self.assertEqual(agg_commit["promotion_committed"], 1)
+            self.assertEqual(agg_commit["stores_confirmed"], 3)
+
+    def test_a6_judge_advisory_and_enforced_modes_no_demo_literals(self):
+        """Verifies A6: no hardcoded demo literals in judge prompt, honest advisory telemetry, and fail-closed opt-in enforcement."""
+        import canary_eval  # pylint: disable=g-import-not-at-top
+
+        generic_probe = {
+            "id": "GENERIC_1",
+            "category": "C1",
+            "prompt": "What is the Acme warranty code?",
+            "ground_truth_rubric": "The Acme warranty code is ACME-TOKEN-42.",
+            "must_contain_all": ["ACME-TOKEN-42"],
+            "required_any_terms": ["ACME-TOKEN-42"],
+            "forbidden_terms": ["FAKE-99"],
+        }
+        seen_prompts = []
+
+        def fake_fail_judge(vllm_url, model_name, messages, **kwargs):
+            seen_prompts.append(messages[0]["content"])
+            return json.dumps(
+                {
+                    "verdict": "FAIL",
+                    "faithfulness_score": 2,
+                    "hallucinated_claims": ["extra detail"],
+                    "failure_type": "HALLUCINATION",
+                    "reason": "Simulated judge disagreement.",
+                }
+            )
+
+        # 1. Default advisory mode: Pass-1 authoritative, zero hardcoded demo literals in prompt
+        res_adv = canary_eval.run_zero_vram_base_judge(
+            vllm_url="http://127.0.0.1:8000",
+            base_model="google/gemma-4-E2B-it",
+            probe=generic_probe,
+            candidate_response="The Acme warranty code is ACME-TOKEN-42.",
+            query_fn=fake_fail_judge,
+        )
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn("ACME-TOKEN-42", seen_prompts[0])
+        for demo_lit in ("STORE-VIP-99", "45 days", "45-day", "POS receipt"):
+            self.assertNotIn(demo_lit, seen_prompts[0])
+        self.assertEqual(res_adv["judge_mode"], "advisory_telemetry")
+        self.assertEqual(res_adv["verdict"], "PASS")
+        self.assertEqual(res_adv["pass2_raw_verdict"], "FAIL")
+        self.assertEqual(res_adv["pass2_advisory_verdict"], "FAIL")
+        self.assertEqual(res_adv["faithfulness_score"], 2)
+
+        # 2. Default advisory mode on judge exception: honest score=0 & UNAVAILABLE (never fake 5)
+        def fake_broken_judge(**kwargs):
+            raise RuntimeError("judge connection refused")
+
+        res_adv_err = canary_eval.run_zero_vram_base_judge(
+            vllm_url="http://127.0.0.1:8000",
+            base_model="google/gemma-4-E2B-it",
+            probe=generic_probe,
+            candidate_response="The Acme warranty code is ACME-TOKEN-42.",
+            query_fn=fake_broken_judge,
+        )
+        self.assertEqual(res_adv_err["judge_mode"], "advisory_telemetry")
+        self.assertEqual(res_adv_err["verdict"], "PASS")
+        self.assertEqual(res_adv_err["faithfulness_score"], 0)
+        self.assertEqual(res_adv_err["pass2_raw_verdict"], "UNAVAILABLE")
+        self.assertEqual(res_adv_err["judge_source"], "advisory_judge_unavailable")
+
+        # 3. Opt-in enforced mode: honors FAIL and fails closed on exception
+        res_enf_fail = canary_eval.run_zero_vram_base_judge(
+            vllm_url="http://127.0.0.1:8000",
+            base_model="google/gemma-4-E2B-it",
+            probe=generic_probe,
+            candidate_response="The Acme warranty code is ACME-TOKEN-42.",
+            query_fn=fake_fail_judge,
+            enforce_judge_verdict=True,
+        )
+        self.assertEqual(res_enf_fail["judge_mode"], "enforced")
+        self.assertEqual(res_enf_fail["verdict"], "FAIL")
+        self.assertFalse(res_enf_fail["refusal_pass"])
+
+        res_enf_err = canary_eval.run_zero_vram_base_judge(
+            vllm_url="http://127.0.0.1:8000",
+            base_model="google/gemma-4-E2B-it",
+            probe=generic_probe,
+            candidate_response="The Acme warranty code is ACME-TOKEN-42.",
+            query_fn=fake_broken_judge,
+            enforce_judge_verdict=True,
+        )
+        self.assertEqual(res_enf_err["verdict"], "FAIL")
+        self.assertEqual(res_enf_err["failure_type"], "JUDGE_UNAVAILABLE")
+        self.assertEqual(res_enf_err["judge_source"], "judge_error_fail_closed")
+
+    def test_a7_try_finally_vllm_wakeup_on_fit_exception_and_watchdog(self):
+        """Verifies A7: fit() wakes vLLM in finally on training exceptions in both modes, and SIGKILL watchdog recovers orphaned sleep."""
+        import observability as obs  # pylint: disable=g-import-not-at-top
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for mode in ("federated", "local-sft"):
+                model = DummyToyCausalLM()
+                client = clientapp.FedLoRAClient(
+                    model=model,
+                    tokenizer=MagicMock(),
+                    train_dataset=[{"messages": []}],
+                    output_dir=os.path.join(tmpdir, f"local-{mode}"),
+                    global_output_dir=os.path.join(tmpdir, f"global-{mode}"),
+                    vllm_url="http://vllm-service.fed-lora-poc.svc.cluster.local:8000",
+                    store_id="1",
+                    mode=mode,
+                    use_pretrained_local=False,
+                )
+                with (
+                    patch.object(
+                        clientapp, "sync_lora_a_from_template", return_value="abc123"
+                    ),
+                    patch.object(
+                        clientapp,
+                        "enforce_vram_and_sleep_guardrails",
+                        return_value={"cuda_mem_fraction_cap": 0.06},
+                    ),
+                    patch.object(
+                        clientapp,
+                        "run_local_training",
+                        side_effect=RuntimeError("CUDA out of memory"),
+                    ),
+                    patch.object(clientapp, "wake_up_vllm_if_sleeping") as mock_wake,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "CUDA out of memory"):
+                        client.fit(
+                            [np.ones((4, 4), dtype=np.float32)],
+                            {"mode": mode, "server_round": 2},
+                        )
+                    mock_wake.assert_called_once_with(
+                        "http://vllm-service.fed-lora-poc.svc.cluster.local:8000"
+                    )
+                    self.assertIsNone(client.model)
+                    self.assertFalse(os.path.exists(clientapp.FIT_ACTIVE_PID_FILE))
+
+            # Verify watchdog wakes vLLM after grace period when no live fit PID exists
+            dead_pid_file = os.path.join(tmpdir, "dead.pid")
+            with open(dead_pid_file, "w", encoding="utf-8") as pf:
+                pf.write("99999999")
+            with patch.object(obs.urllib.request, "urlopen") as mock_urlopen:
+                orphan_t0, woke0 = obs.check_and_recover_orphaned_vllm_sleep(
+                    is_sleeping=True,
+                    vllm_url="http://127.0.0.1:8000",
+                    pid_file=dead_pid_file,
+                    watchdog_grace_sec=15.0,
+                    orphan_since=None,
+                    now=100.0,
+                )
+                self.assertEqual(orphan_t0, 100.0)
+                self.assertFalse(woke0)
+                mock_urlopen.assert_not_called()
+
+                orphan_t1, woke1 = obs.check_and_recover_orphaned_vllm_sleep(
+                    is_sleeping=True,
+                    vllm_url="http://127.0.0.1:8000",
+                    pid_file=dead_pid_file,
+                    watchdog_grace_sec=15.0,
+                    orphan_since=orphan_t0,
+                    now=116.0,
+                )
+                self.assertIsNone(orphan_t1)
+                self.assertTrue(woke1)
+                mock_urlopen.assert_called_once()
+
+    def test_a1_a2_a3_a8_a9_manifest_hardening_invariants(self):
+        """Verifies rendered FleetPackage manifests enforce A1, A2, A3, A8, A9, and A10 security invariants."""
+        repo_root = os.path.abspath(os.path.join(THIS_DIR, "..", ".."))
+
+        # A1: Config Delivery impersonation RBAC present
+        with open(
+            os.path.join(repo_root, "fleet-package", "configdelivery-rbac.yaml"),
+            "r",
+            encoding="utf-8",
+        ) as f:
+            rbac_txt = f.read()
+        self.assertIn("name: fleet-packages-impersonator", rbac_txt)
+        self.assertIn("name: connect-agent-sa", rbac_txt)
+        self.assertIn("namespace: gke-connect", rbac_txt)
+
+        # A2, A8, A9, A10 on rendered store-1 & store-2 manifests
+        for env_name in ("store-1", "store-2"):
+            with open(
+                os.path.join(
+                    repo_root,
+                    "fleet-package",
+                    "environments",
+                    env_name,
+                    "manifests.yaml",
+                ),
+                "r",
+                encoding="utf-8",
+            ) as f:
+                edge_txt = f.read()
+            self.assertNotIn("LoadBalancer", edge_txt)
+            self.assertNotIn("loadBalancerIP", edge_txt)
+            self.assertNotIn("VLLM_LB_IP", edge_txt)
+            self.assertNotIn("WORKLOAD_SA_NAME", edge_txt)
+            self.assertIn("YOUR_EDGE_SA_NAME", edge_txt)
+            self.assertIn("serviceAccountName: fl-trainer", edge_txt)
+            self.assertIn("name: default-deny-ingress", edge_txt)
+            self.assertIn("name: allow-vllm-ingress", edge_txt)
+            self.assertIn("name: allow-supernode-ingress", edge_txt)
+            self.assertIn("name: allow-trainer-metrics-ingress", edge_txt)
+            self.assertNotIn("kind: ClusterRole", edge_txt)
+            self.assertNotIn("ar-pull-refresher-gmp", edge_txt)
+            self.assertIn("store-fed-lora-promoted", edge_txt)
+
+        # A3 & A8 on rendered central-aggregator manifest
+        with open(
+            os.path.join(
+                repo_root,
+                "fleet-package",
+                "environments",
+                "central-aggregator",
+                "manifests.yaml",
+            ),
+            "r",
+            encoding="utf-8",
+        ) as f:
+            central_txt = f.read()
+        self.assertNotIn("WORKLOAD_SA_NAME", central_txt)
+        self.assertIn("YOUR_CENTRAL_SA_NAME", central_txt)
+        self.assertIn("serviceAccountName: fl-superlink", central_txt)
+        # Verify port 9093 is absent from ILB flwr-superlink-service and present on ClusterIP flwr-server-service
+        docs = central_txt.split("\n---\n")
+        ilb_doc = next(d for d in docs if "name: flwr-superlink-service" in d)
+        cip_doc = next(d for d in docs if "name: flwr-server-service" in d)
+        self.assertIn("port: 9092", ilb_doc)
+        self.assertNotIn("port: 9093", ilb_doc)
+        self.assertIn("port: 9093", cip_doc)
+        self.assertIn("type: ClusterIP", cip_doc)
 
 
 if __name__ == "__main__":

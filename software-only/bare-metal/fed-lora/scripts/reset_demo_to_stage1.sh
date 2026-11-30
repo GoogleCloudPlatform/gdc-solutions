@@ -73,8 +73,6 @@ export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
 export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
 export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
-export STORE1_VLLM_LB_IP="${STORE1_VLLM_LB_IP:-YOUR_STORE_1_VLLM_LB_IP}"
-export STORE2_VLLM_LB_IP="${STORE2_VLLM_LB_IP:-YOUR_STORE_2_VLLM_LB_IP}"
 export GCS_BUCKET_NAME="${GCS_BUCKET_URI#gs://}"
 export GCS_BUCKET_NAME="${GCS_BUCKET_NAME:-YOUR_GCS_BUCKET}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
@@ -140,27 +138,27 @@ if [[ ${DRY_RUN} != "true" ]] && command -v gcloud > /dev/null 2>&1; then
   fi
 fi
 
-# Helper to unload LoRA adapter from vLLM
+# Helper to unload LoRA adapter from ClusterIP vLLM
 unload_vllm_adapter() {
-  local target_ip="$1"
+  local store_id="$1"
   local target_ctx="$2"
   local adapter_name="$3"
   local payload="{\"lora_name\": \"${adapter_name}\"}"
 
-  log_info "Unloading adapter '${adapter_name}' from vLLM on ${target_ip}:8000..."
+  log_info "Unloading adapter '${adapter_name}' from Store ${store_id} vLLM..."
   if [[ ${DRY_RUN} == "true" ]]; then
-    log_success "[DRY-RUN] Unloaded '${adapter_name}' from ${target_ip}:8000."
+    log_success "[DRY-RUN] Unloaded '${adapter_name}' from Store ${store_id} vLLM."
     return 0
   fi
 
   # Attempt Tier 1: Local Kubernetes Port-Forward (127.0.0.1:18001 / 127.0.0.1:18002)
   if command -v resolve_vllm_pf_url > /dev/null 2>&1; then
     local pf_url
-    pf_url=$(resolve_vllm_pf_url "${target_ip}" "/v1/unload_lora_adapter")
+    pf_url=$(resolve_vllm_pf_url "${store_id}" "/v1/unload_lora_adapter")
     if curl -s --connect-timeout 2 --max-time 5 -X POST "${pf_url}" \
       -H "Content-Type: application/json" \
       -d "${payload}" > /dev/null 2>&1; then
-      log_success "K8s Port-Forward: Unloaded '${adapter_name}' from ${target_ip}:8000."
+      log_success "K8s Port-Forward: Unloaded '${adapter_name}' from Store ${store_id} vLLM."
       return 0
     fi
   fi
@@ -174,15 +172,7 @@ unload_vllm_adapter() {
     curl -s -X POST "http://vllm-service.fed-lora-poc.svc.cluster.local:8000/v1/unload_lora_adapter" \
     -H "Content-Type: application/json" \
     -d "${payload}" > /dev/null 2>&1; then
-    log_success "In-Cluster exec: Unloaded '${adapter_name}' from ${target_ip}:8000."
-    return 0
-  fi
-
-  # Attempt Tier 3: Direct HTTP (when running inside VPC)
-  if curl -s --connect-timeout 2 --max-time 5 -X POST "http://${target_ip}:8000/v1/unload_lora_adapter" \
-    -H "Content-Type: application/json" \
-    -d "${payload}" > /dev/null 2>&1; then
-    log_success "Direct HTTP: Unloaded '${adapter_name}' from ${target_ip}:8000."
+    log_success "In-Cluster exec: Unloaded '${adapter_name}' from Store ${store_id} vLLM."
     return 0
   fi
 }
@@ -200,11 +190,11 @@ for ctx in "${STORE1_CONTEXT}" "${STORE2_CONTEXT}"; do
 done
 
 for adapter in "store1-local-adapter" "store-fed-lora-round-1" "store-fed-lora-round-2" "store-fed-lora-round-3" "store-fed-lora-candidate" "store-fed-lora-promoted"; do
-  unload_vllm_adapter "${STORE1_VLLM_LB_IP}" "${STORE1_CONTEXT}" "${adapter}"
+  unload_vllm_adapter "1" "${STORE1_CONTEXT}" "${adapter}"
 done
 
 for adapter in "store2-local-adapter" "store-fed-lora-round-1" "store-fed-lora-round-2" "store-fed-lora-round-3" "store-fed-lora-candidate" "store-fed-lora-promoted"; do
-  unload_vllm_adapter "${STORE2_VLLM_LB_IP}" "${STORE2_CONTEXT}" "${adapter}"
+  unload_vllm_adapter "2" "${STORE2_CONTEXT}" "${adapter}"
 done
 
 # ------------------------------------------------------------------------------
