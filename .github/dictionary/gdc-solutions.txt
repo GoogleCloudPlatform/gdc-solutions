@@ -122,6 +122,7 @@ fhash
 fileno
 finditer
 finops
+firewalled
 fitins
 fitres
 fixedclipping

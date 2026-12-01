@@ -18,46 +18,52 @@ limitations under the License.
 
 ## Overview
 
-This Solution Reference Implementation (SRI) provides reproducible Day-0 and
-Day-1 platform deployment steps for federated Low-Rank Adaptation (Fed-LoRA). It
-connects retail store clusters running Distributed Cloud software only to a
-central Google Kubernetes Engine (GKE) aggregator. The platform is
-Flower-application, model-modality, and edge-GPU agnostic, validated with
-`google/gemma-4-E2B-it`. For topology, components, GPU memory sizing, and
+Federated learning adapts a shared model across decentralized edge nodes on
+local data without centralizing raw records. Pairing it with Parameter-Efficient
+Fine-Tuning (PEFT) via Low-Rank Adaptation (LoRA) freezes the base model and
+exchanges lightweight adapter updates. GitOps and Config Delivery `FleetPackage`
+resources decouple platform components (`vLLM`, `SuperLink`, `SuperNode`,
+`SuperExec`) from Flower App Bundles (`.fab`) that fine-tune and update serving
+adapters.
+
+This Solution Reference Implementation (SRI) covers Day-0 and Day-1 deployment
+of Flower across Distributed Cloud software only edge clusters and a central
+Google Kubernetes Engine (GKE) cluster. A sample Fed-LoRA Flower app
+demonstrates the workflow with a text open-weight model (for example Gemma 4,
+`google/gemma-4-E2B-it`) across two retail stores. For topology, GPU sizing, and
 trade-offs, see **Architecture and design** in the
 [Solution Reference Architecture (SRA)](../README.md#architecture-and-design).
 
-The guide follows a two-phase platform boundary:
+This guide covers **Phase A (baseline prerequisites and platform deployment)**:
 
-- **Phase A (Baseline prerequisites):** Verify pre-deployed store clusters, the
-  GKE aggregator, NVIDIA GPU Operator time-slicing (`replicas: 2`), and Fleet
-  Workload Identity. Also verify Google Cloud Managed Service for Prometheus
-  (GMP), store-to-aggregator `:9092` reachability, Cloud Build repository links,
-  Artifact Registry, Cloud Storage, and Hugging Face access.
-- **Phase B (Fed-LoRA platform layer):** Hydrate environment placeholders, build
-  runtime container images with Cloud Build, and roll out `FleetPackage`
-  workloads. Stage store-local datasets out of band, deploy the Cloud Monitoring
-  dashboard, and verify app-agnostic Flower connectivity, base-model serving,
-  network isolation, RBAC, data sovereignty, and telemetry.
+- **Baseline prerequisites:** Verify pre-deployed edge clusters, the GKE
+  aggregator, GPU time-slicing (`replicas: 2`), Fleet Workload Identity, GMP,
+  `:9092` routing, Cloud Build, Artifact Registry, Cloud Storage, and Hugging
+  Face access.
+- **Platform deployment:** Hydrate placeholders, build images, roll out
+  `FleetPackage` workloads, stage edge-local datasets out of band, deploy the
+  dashboard, and verify connectivity, serving, isolation, RBAC, sovereignty, and
+  telemetry.
 
-Building Flower App Bundles (`.fab`), running warm-start or federated training
-rounds, and managing Day-2 operations live in the
-[Solution User Guide (SUG)](user-guide.md).
+**Phase B (Flower application and MLOps lifecycle)** lives in the
+[Solution User Guide (SUG)](user-guide.md), covering `.fab` bundles, federated
+rounds, and Day-2 operations.
 
 <!-- prettier-ignore -->
 > [!WARNING]
-> This reference implementation enforces edge `NetworkPolicy` ingress isolation
-> and least-privilege Workload Identity, validating functional federated
-> plumbing and base serving. Production deployments additionally require mTLS on
-> Flower gRPC channels, Secure Aggregation (`SecAgg+`), and persistent
-> `SuperLink` state storage; see [Considerations](../README.md#considerations)
-> in the SRA.
+> This reference implementation, sample Flower app, and configurations are a
+> proof of concept for demonstration and functional validation, not for
+> production deployment as-is. Open-source components such as Flower rely on
+> community support. While edge `NetworkPolicy` isolation and least-privilege
+> Workload Identity are enforced, production deployments require mTLS on Flower
+> gRPC channels, `SecAgg+`, and persistent `SuperLink` state; see
+> [Considerations](../README.md#considerations) in the SRA.
 
 <!-- prettier-ignore -->
 > [!NOTE]
 > Deploying `google/gemma-4-E2B-it` requires accepting the [Gemma Terms of
 > Use](https://ai.google.dev/gemma/terms) on Hugging Face before bootstrapping
-> store cluster secrets.
+> edge cluster secrets.
 
 <!-- prettier-ignore -->
 > [!WARNING]
@@ -69,32 +75,30 @@ rounds, and managing Day-2 operations live in the
 
 ## Objectives
 
-Complete Phase A verification and Phase B rollout to achieve the following Day-1
-platform outcomes:
+Complete Phase A prerequisite verification and platform deployment to achieve
+the following Day-1 outcomes:
 
 - Verify baseline cluster registrations, GPU time-slicing capacity
   (`nvidia.com/gpu: 2`), Workload Identity pools, observability custom
   resources, network routing, and cloud registries.
 - Populate a private GitHub GitOps repository from the solution package, replace
-  `YOUR_*` placeholders, and render deterministic per-store and central
-  manifests.
+  `YOUR_*` placeholders, and render deterministic edge and central manifests.
 - Build and push pre-baked `flwr-trainer` and `flwr-superlink` container images
   to Artifact Registry with Cloud Build.
-- Reconcile central and store workloads, edge `NetworkPolicy` isolation, and
+- Reconcile central and edge workloads, edge `NetworkPolicy` isolation, and
   `PodMonitoring` through Config Delivery `FleetPackage` resources, stage
-  store-local datasets out of band, and deploy the Cloud Monitoring dashboard.
+  edge-local datasets out of band, and deploy the Cloud Monitoring dashboard.
 - Pass the app-agnostic platform exit gate across Flower Control API and online
-  `SuperNode` registration, vLLM base-model serving, store data sovereignty,
+  `SuperNode` registration, vLLM base-model serving, edge data sovereignty,
   network and RBAC isolation, OpenMetrics health, and Cloud Monitoring.
 
 ## Before you begin
 
-Phase A treats clusters and foundational platform add-ons as pre-deployed
-prerequisites. Run the verification checks in each subsection below before
-starting Phase B; if any component is absent, create it using the linked
-official documentation. Deploying this reference implementation incurs billable
-charges for GKE, Cloud Build, Artifact Registry, Cloud Storage, and Cloud
-Monitoring; estimate costs with the
+Phase A treats clusters and foundational add-ons as pre-deployed prerequisites.
+Run these checks before deploying the platform layer; if any prerequisite is
+absent, create it using the linked official documentation. Deploying this
+reference implementation incurs billable charges for GKE, Cloud Build, Artifact
+Registry, Cloud Storage, and Cloud Monitoring; estimate costs with the
 [Google Cloud Pricing Calculator](https://cloud.google.com/products/calculator).
 
 ### Set up workstation tools and reference configuration
@@ -120,9 +124,9 @@ table below.
 | `YOUR_PROJECT_ID`         | `PROJECT_ID`                    | Google Cloud fleet host project ID                                                                    | `retail-edge-fl-prod`        |
 | `YOUR_PROJECT_NUMBER`     | `PROJECT_NUMBER`                | Numeric Google Cloud fleet host project number (for Config Delivery RBAC)                             | `123456789012`               |
 | `YOUR_GCP_ZONE`           | `ZONE`                          | Compute zone of the central GKE aggregator node pool                                                  | `us-central1-b`              |
-| `YOUR_VPC_NAME`           | `VPC_NAME`                      | Custom VPC network hosting store and aggregator subnets                                               | `edge-fl-vpc`                |
-| `YOUR_SUBNET_NAME`        | `SUBNET_NAME`                   | Subnet hosting store nodes and the aggregator Internal LoadBalancer                                   | `edge-fl-subnet`             |
-| `YOUR_STORE_CIDR`         | `SUBNET_CIDR`                   | Source IPv4 CIDR of edge store clusters allowed by the SuperLink Internal LoadBalancer (`:9092`)      | `10.100.0.0/24`              |
+| `YOUR_VPC_NAME`           | `VPC_NAME`                      | Custom VPC network hosting edge and aggregator subnets                                                | `edge-fl-vpc`                |
+| `YOUR_SUBNET_NAME`        | `SUBNET_NAME`                   | Subnet hosting edge nodes and the aggregator Internal LoadBalancer                                    | `edge-fl-subnet`             |
+| `YOUR_STORE_CIDR`         | `SUBNET_CIDR`                   | Source IPv4 CIDR of edge clusters allowed by the SuperLink Internal LoadBalancer (`:9092`)            | `10.100.0.0/24`              |
 | `YOUR_STORE_1_CLUSTER`    | `STORE1_CLUSTER_NAME`           | Global Fleet membership name of Distributed Cloud software only edge cluster 1                        | `edge-store-1`               |
 | `YOUR_STORE_2_CLUSTER`    | `STORE2_CLUSTER_NAME`           | Global Fleet membership name of Distributed Cloud software only edge cluster 2                        | `edge-store-2`               |
 | `YOUR_AGGREGATOR_CLUSTER` | `GKE_CLUSTER_NAME`              | Name and regional Fleet membership of the central GKE aggregator cluster                              | `central-fl-aggregator`      |
@@ -224,14 +228,14 @@ export PROJECT_NUMBER
 > resources and its linked 2nd-generation Cloud Build connection, which is
 > currently the supported Config Delivery control-plane region.
 
-### Verify store and aggregator clusters
+### Verify edge and aggregator clusters
 
 Ensure your environment provides the following pre-deployed clusters:
 
-- **Store clusters:** Two or more single-node
+- **Edge clusters:** Two or more single-node or three-node
   [Distributed Cloud software only for bare metal](https://cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs/clusters/create-clusters-overview)
-  clusters (`1.36.0` or later), each with one NVIDIA GPU sized per
-  [Hardware constraints](../README.md#hardware-constraints). Each store cluster
+  clusters (`1.36.0` or later), each with an NVIDIA GPU sized per
+  [Hardware constraints](../README.md#hardware-constraints). Each edge cluster
   must be
   [registered to the project Fleet](https://cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs/clusters/register-clusters)
   in `locations/global`.
@@ -240,7 +244,7 @@ Ensure your environment provides the following pre-deployed clusters:
   (`1.35` or later)
   [registered to the same Fleet](https://cloud.google.com/kubernetes-engine/docs/fleets/register-clusters)
   in `locations/${REGION}`.
-- **Subnet and quota hygiene:** Enable Private Google Access on store and GKE
+- **Subnet and quota hygiene:** Enable Private Google Access on edge and GKE
   subnets and allow IP-in-IP (`ipip`, protocol 4) across multi-node Cilium
   clusters. When emulating bare metal on Compute Engine, check Blackwell or G4
   quota via `gcloud alpha quotas info list --service=compute.googleapis.com`.
@@ -290,7 +294,7 @@ Confirm each `memberships describe` call returns `READY` and
 
 - On the
   [Kubernetes Engine > Clusters](https://console.cloud.google.com/kubernetes/list/overview)
-  page, both store clusters and the central GKE aggregator appear with `OK`
+  page, both edge clusters and the central GKE aggregator appear with `OK`
   status.
 - On the
   [Kubernetes Engine > Fleets](https://console.cloud.google.com/kubernetes/fleet)
@@ -298,12 +302,12 @@ Confirm each `memberships describe` call returns `READY` and
 
 ### Verify GPU Operator and time-slicing
 
-Each store cluster requires
+Each edge cluster requires
 [NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-sharing.html)
 `v26.7.0` (driver `595.91.07` on Linux 6.8+ Blackwell hosts) installed with
 `-n gpu-operator --create-namespace` and `RuntimeClass` `nvidia`. Verify no
 orphaned GPU Operator deployment runs in `default` or another namespace. On
-single-GPU stores, apply `prerequisites/gpu-time-slicing/`
+single-GPU edge nodes, apply `prerequisites/gpu-time-slicing/`
 (`ConfigMap/time-slicing-config` with `replicas: 2`, `migStrategy: none`, and
 `ClusterPolicy/cluster-policy`). Time-slicing lets `vllm-gemma4` and
 `flwr-trainer` share one card while vLLM Level-1 sleep arbitrates VRAM. Skip
@@ -328,7 +332,7 @@ for ctx in store-1-ctx store-2-ctx; do
 done
 ```
 
-On single-GPU store clusters, apply `prerequisites/gpu-time-slicing/` from the
+On single-GPU edge clusters, apply `prerequisites/gpu-time-slicing/` from the
 solution package. Confirm `gpu-operator` runs solely in `gpu-operator` (none in
 `default`), `RuntimeClass` `nvidia` exists, `ClusterPolicy/cluster-policy`
 reaches `ready`, and `allocatable["nvidia.com/gpu"]` equals `"2"`:
@@ -370,14 +374,14 @@ rm -rf "${PREREQ_TMP}"
 
 Confirm the command exits `0`, lists `gpu-operator` solely in namespace
 `gpu-operator` (none in `default`), and prints
-`cluster-policy=ready, allocatable nvidia.com/gpu=2` for both store contexts.
+`cluster-policy=ready, allocatable nvidia.com/gpu=2` for both edge contexts.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
 - On the
   [Kubernetes Engine > Workloads](https://console.cloud.google.com/kubernetes/workload)
   page, filter by namespace `gpu-operator` and verify `gpu-operator` workloads
-  are `OK` on both store clusters.
+  are `OK` on both edge clusters.
 
 ### Verify Fleet Workload Identity, GMP observability, and network routing
 
@@ -386,23 +390,23 @@ clusters:
 
 - **Workload Identity:** Enable
   [Fleet Workload Identity](https://cloud.google.com/kubernetes-engine/fleet-management/docs/use-workload-identity)
-  (`${PROJECT_ID}.svc.id.goog`) on store clusters and
+  (`${PROJECT_ID}.svc.id.goog`) on edge clusters and
   [Workload Identity Federation for GKE](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity)
   on the aggregator so pods authenticate without static service account keys.
 - **GMP and Cloud Logging:** Enable
   [application metrics and logs](https://cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs/operate/logging-monitoring)
   (`enableGMPForApplications: true`, `enableCloudLoggingForApplications: true`)
-  on store clusters. Enable
+  on edge clusters. Enable
   [Google Cloud Managed Service for Prometheus](https://cloud.google.com/monitoring/kubernetes-engine/prometheus)
   on GKE so `PodMonitoring` targets (ports 8000, 9100, and 9400) are scraped.
-- **Store-to-aggregator `:9092` reachability:** Permit outbound TCP `:9092` from
+- **Edge-to-aggregator `:9092` reachability:** Permit outbound TCP `:9092` from
   `${SUBNET_CIDR}` to `${FLWR_SERVER_INTERNAL_LB_IP}` on the
   [Internal passthrough Network Load Balancer](https://cloud.google.com/kubernetes-engine/docs/how-to/internal-load-balancing)
-  subnet; stores require zero inbound Flower firewall rules.
+  subnet; edge clusters require zero inbound Flower firewall rules.
 - **Endpoint source restrictions:** `flwr-superlink-service` exposes only
   FleetAPI (`:9092`) restricted to
   `loadBalancerSourceRanges: ["${SUBNET_CIDR}"]`; Control API (`:9093`) is
-  `ClusterIP`-only on `flwr-server-service`. Store `vllm-service` (`:8000`) is
+  `ClusterIP`-only on `flwr-server-service`. Edge `vllm-service` (`:8000`) is
   `ClusterIP`-only, guarded by `fed-lora-poc` `NetworkPolicy` rules so
   `VLLM_SERVER_DEV_MODE=1` sleep endpoints stay cluster-internal.
 
@@ -425,7 +429,7 @@ done
 
 Confirm the workload identity pool equals `${PROJECT_ID}.svc.id.goog`,
 `podmonitorings.monitoring.googleapis.com` exists on all three clusters, and
-both stores print `true true`.
+both edge clusters print `true true`.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
@@ -436,7 +440,8 @@ both stores print `true true`.
 
 ### Verify Cloud Build repository connection, registries, and Gemma access
 
-Ensure the cloud-side services and credentials exist before deploying Phase B:
+Ensure the cloud-side services and credentials exist before deploying the
+platform layer:
 
 - **Private GitHub repository and Cloud Build connection:** Create a **private**
   GitHub repository (`${GITHUB_ORG}/${GITHUB_REPO}`, never a public fork) with
@@ -451,7 +456,7 @@ Ensure the cloud-side services and credentials exist before deploying Phase B:
   [Artifact Registry repository](https://cloud.google.com/artifact-registry/docs/repositories/create-repos)
   (`${AR_REPO}`) in `${REGION}` and one regional
   [Cloud Storage bucket](https://cloud.google.com/storage/docs/creating-buckets)
-  (`gs://${GCS_BUCKET}`) with uniform bucket-level access; raw store training
+  (`gs://${GCS_BUCKET}`) with uniform bucket-level access; raw edge training
   data never enters `gs://${GCS_BUCKET}`.
 - **Hugging Face Gemma token:** Accept the gated model license on
   [`google/gemma-4-E2B-it`](https://huggingface.co/google/gemma-4-E2B-it) and
@@ -704,9 +709,9 @@ and round checkpoint prefixes.
 
 ## Configure placeholders and render FleetPackage manifests
 
-Phase B starts by seeding your private GitHub repository from the published
-solution package, substituting environment placeholders, and hydrating Kustomize
-overlays into rendered environment manifests.
+Platform deployment starts by seeding your private GitHub repository from the
+published solution package, substituting environment placeholders, and hydrating
+Kustomize overlays into rendered environment manifests.
 
 <!-- prettier-ignore -->
 > [!CAUTION]
@@ -772,7 +777,7 @@ done < <(find base overlays fleet-package docker config/monitoring config/fed_lo
 Verify `base/flwr-server/gke-flwr-superlink-ilb-service.yaml` exposes only
 FleetAPI (`:9092`) on `flwr-superlink-service` restricted to `YOUR_STORE_CIDR`.
 Control API (`:9093`) stays `ClusterIP`-only on `flwr-server-service` for
-operator `kubectl port-forward` access, and store `vllm-service` (`:8000`) is
+operator `kubectl port-forward` access, and edge `vllm-service` (`:8000`) is
 `ClusterIP`-only behind `NetworkPolicy` rules:
 
 ```yaml
@@ -828,7 +833,7 @@ rendering):
 | Area                             | Package file(s)                                                      | Example values (lab-validated defaults, tune for your hardware)                                                                                                         | Role                                                                                                            |
 | :------------------------------- | :------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
 | **vLLM serving & sleep handoff** | `base/vllm-serving/vllm-gemma4-deployment.yaml`                      | `--gpu-memory-utilization 0.85`, `--max-lora-rank 16`, `--enable-lora`, `--enable-sleep-mode`, `32Gi`/`64Gi` memory request/limit, `16Gi` `/dev/shm`                    | Daytime KV-cache fraction, adapter rank ceiling, shared memory, and host RAM headroom for Level-1 sleep offload |
-| **Store pods & shared volume**   | `base/flwr-client/*.yaml`, `base/vllm-serving/shared-model-pvc.yaml` | `flwr-supernode --isolation process`, `flwr-trainer` `12Gi`/`16Gi` memory request/limit and `8Gi` `/dev/shm`, `50Gi` `shared-model-pvc`, `replicas: 2` GPU time-slicing | Subprocess-isolated QLoRA worker memory, shared memory, and node-local model/dataset storage                    |
+| **Edge pods & shared volume**    | `base/flwr-client/*.yaml`, `base/vllm-serving/shared-model-pvc.yaml` | `flwr-supernode --isolation process`, `flwr-trainer` `12Gi`/`16Gi` memory request/limit and `8Gi` `/dev/shm`, `50Gi` `shared-model-pvc`, `replicas: 2` GPU time-slicing | Subprocess-isolated QLoRA worker memory, shared memory, and node-local model/dataset storage                    |
 
 <!-- mdformat on -->
 
@@ -841,7 +846,7 @@ in the SUG.
 
 Config Sync rejects unrendered `Kustomization` files in Config Delivery bundles
 with error `KNV2010`. Run `scripts/render_fleet_manifests.sh` inside
-`${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}` to compile store and aggregator
+`${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}` to compile edge and aggregator
 overlays into flat `fleet-package/environments/*/manifests.yaml` files. Verify
 zero drift with `--check`, then commit and push tag `${PACKAGE_RELEASE}`:
 
@@ -876,8 +881,8 @@ pushed tag.
 
 Build and push the two pre-baked runtime images into
 `${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}` using
-`docker/cloudbuild-images.yaml` so store and central pods start
-deterministically without runtime `pip install` calls:
+`docker/cloudbuild-images.yaml` so edge and central pods start deterministically
+without runtime `pip install` calls:
 
 - **`flwr-trainer:${IMAGE_TAG}` (`docker/Dockerfile.trainer`):** Extends Vertex
   AI Model Garden
@@ -924,13 +929,13 @@ minutes, `533 s`). Confirm `gcloud artifacts docker images list` prints both
 
 ## Deploy FleetPackages and verify workload rollout
 
-### Bind IAM policies, grant Config Delivery RBAC, and bootstrap store secrets
+### Bind IAM policies, grant Config Delivery RBAC, and bootstrap edge secrets
 
 Create the three service accounts and split Workload Identity bindings, then
 grant Config Delivery RBAC for Connect Gateway impersonation and `RootSync`
 management on all three clusters. Pass the edge bucket IAM condition via
 `--condition-from-file` so commas in descriptions never break `gcloud` flag
-parsing, and seed out-of-Git store secrets (`hf-token-secret`, initial
+parsing, and seed out-of-Git edge secrets (`hf-token-secret`, initial
 `ar-pull-secret`):
 
 ```bash
@@ -1032,12 +1037,12 @@ done
 ### Label fleet memberships and create the FleetPackages
 
 Apply selector labels (`--location="${REGION}"` for GKE; `--location=global` for
-stores) and create `fed-lora-central-package` followed by
+edge clusters) and create `fed-lora-central-package` followed by
 `fed-lora-edge-package`. Inspect `fleet-package/fleetpackage-edge.yaml` to
 verify `path: software-only/bare-metal/fed-lora/fleet-package/environments` and
-`variantNameTemplate: ${membership.labels['store']}` route each store variant.
-If you copied `software-only/bare-metal/fed-lora/` directly to the repository
-root, shorten `path` to `fleet-package/environments`:
+`variantNameTemplate: ${membership.labels['store']}` route each edge cluster
+variant. If you copied `software-only/bare-metal/fed-lora/` directly to the
+repository root, shorten `path` to `fleet-package/environments`:
 
 ```yaml
 deletionPropagationPolicy: FOREGROUND
@@ -1103,8 +1108,9 @@ gcloud container fleet packages create fed-lora-edge-package \
 
 - On the
   [Kubernetes Engine > Fleets](https://console.cloud.google.com/kubernetes/fleet)
-  page, the GKE aggregator shows label `app-tier=fed-lora-aggregator` and stores
-  show `app-tier=fed-lora-edge` plus `store=store-1` or `store=store-2`.
+  page, the GKE aggregator shows label `app-tier=fed-lora-aggregator` and edge
+  clusters show `app-tier=fed-lora-edge` plus `store=store-1` or
+  `store=store-2`.
 - On the
   [Kubernetes Engine > Config](https://console.cloud.google.com/kubernetes/config_management)
   page, open **Packages** to verify `fed-lora-central-package` and
@@ -1118,7 +1124,7 @@ gcloud container fleet packages create fed-lora-edge-package \
 
 Poll `FleetPackage` rollouts and `RootSync` objects directly on each cluster.
 Verify central `SuperLink` (`flwr-superlink-service` `:9092` ILB,
-`flwr-server-service` `:9093` `ClusterIP`, `:9100`, `fl-superlink`) and store
+`flwr-server-service` `:9093` `ClusterIP`, `:9100`, `fl-superlink`) and edge
 workloads (`vllm-gemma4` `:8000` `ClusterIP`, `flwr-supernode` `:9094`,
 `flwr-trainer` `:9100` on `fl-trainer`). Also verify `shared-model-pvc`, all
 four `fed-lora-poc` `NetworkPolicy` rules, and all four `PodMonitoring`
@@ -1200,8 +1206,8 @@ reports `LAST_SYNCED` with empty `RENDER_ERRS` and `SYNC_ERRS`. Verify
 only, `flwr-server-service` (`ClusterIP`) exposes `9093/TCP`, and `vllm-service`
 is `ClusterIP` behind all four `NetworkPolicy` objects. Confirm `fl-superlink`
 and `fl-trainer` service accounts exist, `shared-model-pvc` is `Bound`, all
-deployments report `1/1`, and `:8000/v1/models` returns HTTP `200` on every
-store.
+deployments report `1/1`, and `:8000/v1/models` returns HTTP `200` on every edge
+cluster.
 
 In lab validation across both central and edge `cloudBuildRepository`
 `FleetPackage` releases, rollout convergence across all three `RootSync` targets
@@ -1209,7 +1215,7 @@ took about `188 s` with zero `vllm-gemma4` restarts.
 
 <!-- prettier-ignore -->
 > [!NOTE]
-> Store applications needing external inference should front `vllm-service` with
+> Edge applications needing external inference should front `vllm-service` with
 > a dedicated proxy allowlisting only `/v1/chat/completions` and `/v1/models`,
 > keeping `VLLM_SERVER_DEV_MODE=1` sleep endpoints cluster-internal.
 
@@ -1225,17 +1231,16 @@ took about `188 s` with zero `vllm-gemma4` restarts.
   `flwr-supernode`, and `flwr-trainer` in `${EDGE_NAMESPACE}` all show `OK`
   (`1/1`).
 
-### Stage store-local training datasets out of band
+### Stage edge-local training datasets out of band
 
-Raw store training data never enters Git, Config Delivery OCI bundles,
-Kubernetes `ConfigMap` objects, or Cloud Storage. In the repository layout,
-`overlays/` and `fleet-package/environments/` hold infrastructure manifests
-only, while reference sample files live separately under
-`samples/store-{1,2}/train.jsonl`. Stage each store's local JSONL dataset
-directly onto `shared-model-pvc`
+Raw edge training data never enters Git, Config Delivery OCI bundles, Kubernetes
+`ConfigMap` objects, or Cloud Storage. In the repository layout, `overlays/` and
+`fleet-package/environments/` hold infrastructure manifests only, while sample
+datasets live separately under `samples/store-{1,2}/train.jsonl`. Stage each
+edge cluster's local JSONL dataset onto `shared-model-pvc`
 (`/mnt/models/edge-data/store-<ID>/train.jsonl`) out of band using
 `scripts/stage_store_training_data.sh`. Pass `--store1-file` and `--store2-file`
-for production datasets; omitting them stages `samples/store-{1,2}/train.jsonl`:
+for custom datasets; omitting them stages `samples/store-{1,2}/train.jsonl`:
 
 ```bash
 set -a; source "${SOLUTION_HOME}/.env"; set +a
@@ -1247,7 +1252,7 @@ STORE2_CONTEXT="store-2-ctx" \
 
 Confirm the script prints `[PASS]` with matching SHA-256 checksums for both
 `store-1-ctx` and `store-2-ctx`. Repeat this out-of-band command whenever
-store-local datasets refresh without modifying GitOps manifests.
+edge-local datasets refresh without modifying GitOps manifests.
 
 ### Deploy the Cloud Monitoring dashboard
 
@@ -1288,7 +1293,7 @@ Wait until one non-terminating `flwr-superlink` pod is `Running`, configure
 `~/.flwr/config.toml`, and port-forward `ClusterIP` Service
 `flwr-server-service:9093`. From any directory without an app bundle, confirm
 `flwr-supernode` pods are `1/1 Ready` (`:9094`) and the federation is active on
-`:9093`. Confirm every store `SuperNode` reports `online` over `:9092` and the
+`:9093`. Confirm every edge `SuperNode` reports `online` over `:9092` and the
 run table is empty:
 
 ```bash
@@ -1338,7 +1343,7 @@ flwr ls gke-superlink
 
 Confirm both `flwr-supernode` pods show `READY=true`, `flwr federation list`
 returns an active federation over `127.0.0.1:19093`, `flwr supernode list` lists
-every store `SuperNode` as `online`, and `flwr ls` returns an empty run table.
+every edge `SuperNode` as `online`, and `flwr ls` returns an empty run table.
 
 <!-- prettier-ignore -->
 > [!NOTE]
@@ -1356,11 +1361,11 @@ every store `SuperNode` as `online`, and `flwr ls` returns an empty run table.
   `resource.type="k8s_container" AND resource.labels.namespace_name=("fed-lora-poc" OR "fed-lora-aggregator") AND resource.labels.container_name=("flwr-superlink" OR "flwr-supernode")`
   to verify clean startup logs without gRPC errors.
 
-### Verify base-model serving and store data sovereignty
+### Verify base-model serving and edge data sovereignty
 
-Confirm each store's `vllm-gemma4` server (`:8000`, `ClusterIP`) lists only base
-model `google/gemma-4-E2B-it` and answers a base chat completion from
-`flwr-trainer`. Verify each store's PVC dataset
+Confirm each edge cluster's `vllm-gemma4` server (`:8000`, `ClusterIP`) lists
+only base model `google/gemma-4-E2B-it` and answers a base chat completion from
+`flwr-trainer`. Verify each edge PVC dataset
 (`/mnt/models/edge-data/store-N/train.jsonl`) matches
 `samples/store-N/train.jsonl` SHA-256, rendered GitOps manifests contain zero
 `train.jsonl` entries, `ConfigMap/store-training-data` is absent, and
@@ -1399,7 +1404,7 @@ echo "gcs_jsonl_count=${jsonl_count}"
 test "${jsonl_count}" -eq 0
 ```
 
-Confirm each store prints a matching SHA-256 hash, lists only
+Confirm each edge cluster prints a matching SHA-256 hash, lists only
 `google/gemma-4-E2B-it`, and returns a non-empty base completion. Confirm
 rendered GitOps manifests contain zero `train.jsonl` entries,
 `ConfigMap/store-training-data` is absent, and `gcs_jsonl_count=0` in
@@ -1484,7 +1489,7 @@ reports `cd_patch=true`, `cd_imp=true`, `ar_allow=true`, and `ar_deny=false`.
 ### Verify observability endpoints, metrics, and dashboard
 
 Verify `:9100/metrics` exposes `fed_lora_supernode_up` (`1`) and
-`fed_lora_vllm_up` (`1`) on both stores, `flwr-superlink` exposes
+`fed_lora_vllm_up` (`1`) on both edge clusters, `flwr-superlink` exposes
 `fed_lora_current_round` (`0`), and Cloud Monitoring registers the custom
 dashboard:
 
@@ -1511,8 +1516,8 @@ gcloud monitoring dashboards list \
   --format="value(name,displayName)"
 ```
 
-Confirm both stores report `fed_lora_supernode_up` and `fed_lora_vllm_up` equal
-to `1`, `flwr-superlink` exports `fed_lora_current_round`, and
+Confirm both edge clusters report `fed_lora_supernode_up` and `fed_lora_vllm_up`
+equal to `1`, `flwr-superlink` exports `fed_lora_current_round`, and
 `gcloud monitoring dashboards list` prints the deployed dashboard.
 
 [Cloud Console Verification] In the Google Cloud console, confirm:
@@ -1526,7 +1531,7 @@ to `1`, `flwr-superlink` exports `fed_lora_current_round`, and
   run `fed_lora_supernode_up{namespace="fed-lora-poc"}`,
   `fed_lora_vllm_up{namespace="fed-lora-poc"}`,
   `DCGM_FI_DEV_FB_USED{namespace="gpu-operator"}`, and
-  `vllm:kv_cache_usage_perc{namespace="fed-lora-poc"}` to verify active store
+  `vllm:kv_cache_usage_perc{namespace="fed-lora-poc"}` to verify active edge
   series (`1` for both health gauges).
 - In [Logging > Logs Explorer](https://console.cloud.google.com/logs/query), run
   `resource.type="k8s_container" AND resource.labels.namespace_name=("fed-lora-poc" OR "fed-lora-aggregator")`
@@ -1549,9 +1554,9 @@ and Day-2 operations, see the [Solution User Guide (SUG)](user-guide.md).
 | :------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `FleetPackage` rollout fails with `KNV2010` (`Kustomization` not hydrated)                                           | Raw `kustomization.yaml` was placed inside `fleet-package/environments/` | Keep overlays under `overlays/` only and hydrate flat `manifests.yaml` files via `./scripts/render_fleet_manifests.sh`                                                                 |
 | `FleetPackage` rollout stalls with `403 Forbidden` on `rootsyncs.configsync.gke.io` or Connect Gateway impersonation | Config Delivery service agent or `connect-agent-sa` lacks required RBAC  | Apply `${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/fleet-package/configdelivery-rbac.yaml` on the affected cluster context                                                          |
-| `gcloud container fleet memberships update` returns `NOT_FOUND` during initial labeling                              | Membership location flag (`--location`) mismatches cluster platform type | Use `--location=global` for Distributed Cloud software only store memberships and `--location="${REGION}"` for the GKE aggregator membership                                           |
+| `gcloud container fleet memberships update` returns `NOT_FOUND` during initial labeling                              | Membership location flag (`--location`) mismatches cluster platform type | Use `--location=global` for Distributed Cloud software only edge memberships and `--location="${REGION}"` for the GKE aggregator membership                                            |
 | `FleetPackage` release creation fails with `PERMISSION_DENIED` publishing OCI bundle                                 | `${PUBLISHER_SA_NAME}` lacks Config Delivery publisher IAM role          | Grant `roles/configdelivery.resourceBundlePublisher`, `roles/artifactregistry.writer`, and `roles/logging.logWriter` to `${PUBLISHER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com`   |
-| Store sovereignty check fails with missing `/mnt/models/edge-data/store-N/train.jsonl`                               | Out-of-band dataset staging was skipped after `FleetPackage` rollout     | Run `STORE1_CONTEXT="store-1-ctx" STORE2_CONTEXT="store-2-ctx" "${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/scripts/stage_store_training_data.sh"` once `flwr-trainer` is `Running` |
+| Edge data sovereignty check fails with missing `/mnt/models/edge-data/store-N/train.jsonl`                           | Out-of-band dataset staging was skipped after `FleetPackage` rollout     | Run `STORE1_CONTEXT="store-1-ctx" STORE2_CONTEXT="store-2-ctx" "${SOLUTION_HOME}/${GITHUB_REPO}/${SEED_SUBDIR}/scripts/stage_store_training_data.sh"` once `flwr-trainer` is `Running` |
 
 <!-- mdformat on -->
 
@@ -1563,9 +1568,9 @@ sleep-mode, and LoadBalancer firewall troubleshooting, see
 
 ## Clean up
 
-Remove Phase B resources in reverse deployment order so Config Delivery cleanly
-prunes cluster workloads without orphaning `RootSync` objects or disrupting
-pre-deployed Phase A infrastructure.
+Remove the deployed platform resources in reverse order so Config Delivery
+cleanly prunes cluster workloads without orphaning `RootSync` objects or
+disrupting pre-deployed baseline infrastructure.
 
 <!-- prettier-ignore -->
 > [!CAUTION]
@@ -1639,10 +1644,10 @@ rm -rf "${SOLUTION_HOME}"
 Removing membership labels lets Config Delivery prune `fed-lora-poc` (including
 all four `NetworkPolicy` rules) and `fed-lora-aggregator` workloads while
 `client.lifecycle.config.k8s.io/deletion: detach` preserves the `kube-system`
-observability resource. Phase A retains `ConfigMap/time-slicing-config`,
-`ClusterPolicy/cluster-policy`, and node-local `/var/mnt/fed-lora-models`
-storage (`Retain` policy); wipe node-local directories manually if
-decommissioning store datasets.
+observability resource. Baseline prerequisites retain
+`ConfigMap/time-slicing-config`, `ClusterPolicy/cluster-policy`, and node-local
+`/var/mnt/fed-lora-models` storage (`Retain` policy); wipe node-local
+directories manually if decommissioning edge datasets.
 
 ---
 
