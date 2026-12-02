@@ -527,8 +527,6 @@ place across the project and clusters:
 
 <!-- mdformat on -->
 
----
-
 ## Companion repository layout and configuration
 
 The `software-only/bare-metal/fed-lora/` package contains the Flower
@@ -875,8 +873,6 @@ Confirm `./scripts/render_fleet_manifests.sh --check` exits `0` with zero
 manifest drift and `git ls-remote --tags origin "${PACKAGE_RELEASE}"` lists the
 pushed tag.
 
----
-
 ## Build container images with Cloud Build
 
 Build and push the two pre-baked runtime images into
@@ -924,8 +920,6 @@ minutes, `533 s`). Confirm `gcloud artifacts docker images list` prints both
   [Artifact Registry > Repositories](https://console.cloud.google.com/artifacts)
   page, open `${AR_REPO}` and verify `flwr-trainer` and `flwr-superlink` both
   carry tag `${IMAGE_TAG}`.
-
----
 
 ## Deploy FleetPackages and verify workload rollout
 
@@ -1278,8 +1272,6 @@ console URL.
   page, open the Fed-LoRA dashboard and verify all four metric quadrants and the
   structured log panel load.
 
----
-
 ## Verification
 
 Run the four independent platform checks below to confirm the deployed
@@ -1537,14 +1529,10 @@ equal to `1`, `flwr-superlink` exports `fed_lora_current_round`, and
   `resource.type="k8s_container" AND resource.labels.namespace_name=("fed-lora-poc" OR "fed-lora-aggregator")`
   to confirm edge and aggregator container logs stream.
 
----
-
 ## Operations
 
 For building Flower app bundles, running local warm-start and federated rounds,
 and Day-2 operations, see the [Solution User Guide (SUG)](user-guide.md).
-
----
 
 ## Troubleshooting
 
@@ -1563,8 +1551,6 @@ and Day-2 operations, see the [Solution User Guide (SUG)](user-guide.md).
 For Day-2 training, observability, pull-secret rotation, GPU time-slicing,
 sleep-mode, and LoadBalancer firewall troubleshooting, see
 [Troubleshooting](user-guide.md#troubleshooting) in the SUG.
-
----
 
 ## Clean up
 
@@ -1649,12 +1635,13 @@ observability resource. Baseline prerequisites retain
 `/var/mnt/fed-lora-models` storage (`Retain` policy); wipe node-local
 directories manually if decommissioning edge datasets.
 
----
-
 ## What's next
 
-- Follow the [Solution User Guide (SUG)](user-guide.md) to build the Flower App
-  Bundle (`.fab`), run local warm-start and Round-0 seeding, execute federated
-  rounds, and manage Day-2 operations.
-- Review the architecture diagram, VRAM budget formula, and design decisions in
-  the [Solution Reference Architecture (SRA)](../README.md).
+- **[Solution Reference Architecture (SRA)](../README.md):** Review topology,
+  VRAM sizing, security boundaries, and design decisions.
+- **[Solution User Guide (SUG)](user-guide.md):** Package Flower App Bundles
+  (`.fab`), run federated rounds, and manage Day-2 operations.
+- **[Open model serving on Distributed Cloud software only](https://docs.cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs/solutions/open-model-serving-sw-only):**
+  Review prerequisite vLLM serving deployment and GPU sizing.
+- **[Flower framework documentation](https://flower.ai/docs/framework/):**
+  Explore `SuperLink`, `SuperNode`, `SuperExec`, and `.fab` runtime concepts.

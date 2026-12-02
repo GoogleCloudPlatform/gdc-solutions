@@ -199,6 +199,27 @@ in the SRI.
 
 <!-- mdformat on -->
 
+**Non-IID aggregation considerations:** The example Flower app combines Frozen-A
+LoRA (`FFA-LoRA`), subspace-aware residual merging, proximal base-model
+anchoring, and server-driven canary gating for heterogeneous edge datasets:
+
+- **Preserving asymmetric edge knowledge:** Averaging both LoRA matrices
+  introduces bilinear cross-term noise and dilutes site-specific knowledge by
+  `1/N` across `N` edge clusters. Freezing shared `lora_A`, applying
+  sign-consistent pruning with SVD orthogonal residual projection, and anchoring
+  to the base model retain asymmetric local patterns behind unanimous
+  fail-closed validation.
+- **Possible alternatives to be considered:**
+  - _Plain `FedAvg`:_ Fits largely IID edge datasets where simple weighted
+    averaging suffices; on non-IID fleets, averaging both LoRA matrices can
+    dilute asymmetric policies and introduce cross-matrix interference.
+  - _Unanchored local fine-tuning:_ Fits isolated single-site tuning where
+    base-model retention is secondary; without proximal and KL anchoring, small
+    edge updates can drift on general queries and out-of-domain abstention.
+  - _Direct promotion without consensus gating:_ Fits offline experiments with
+    manual review; unsupervised promotion risks pushing regressed adapters
+    directly into live edge inference.
+
 ### Build and stage the Flower App Bundle
 
 Flower decouples application code (`ServerApp` in `serverapp.py` and `ClientApp`
@@ -741,6 +762,24 @@ receipts to `${GCS_BUCKET_URI}`:
   unload candidate slots via `/v1/unload_lora_adapter`, and restore the last
   approved adapter (`rollback_unapproved_promotion()`).
 
+**Quality gating considerations:** Edge-local two-pass canary evaluation pairs
+authoritative deterministic probes with a zero-VRAM resident base-model judge
+(advisory by default, opt-in enforceable) behind server-driven unanimous
+consensus:
+
+- **On-premises reproducibility and zero extra VRAM:** Local evaluation keeps
+  prompts and edge records on premises with zero cloud egress and `0 MB` of
+  extra VRAM. Deterministic probes guarantee reproducible gating, while the
+  resident base model adds advisory semantic telemetry that reports
+  unavailability honestly or fails closed when enforced.
+- **Possible alternatives to be considered:**
+  - _Cloud-hosted LLM judges:_ Fit non-regulated workloads needing larger
+    frontier judge models; they add external dependencies, per-token cost, and
+    sensitive prompt egress across the WAN.
+  - _Purely generative LLM gating:_ Fits open-ended evaluation rubrics where
+    deterministic checks cannot capture intent; relying solely on generative
+    verdicts risks non-deterministic false rejections on valid paraphrases.
+
 - [Workstation] Reset all edge clusters non-destructively to
   `google/gemma-4-E2B-it` (~`161 s`) without deleting `shared-model-pvc`. Wait
   for one non-terminating `flwr-superlink` pod, re-open the
@@ -1187,6 +1226,7 @@ flwr supernode list gke-superlink
 | `flwr supernode list gke-superlink` shows `0` online nodes, `flwr run` hangs, or `SuperLink` is unreachable (a port-forward timeout error)                                                                                                    | `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) on ILB `flwr-superlink-service` (`:9092` Fleet API only) omits the edge cluster egress range, GCE Enforcer deleted an unrestricted `0.0.0.0/0` rule on `:9092`, `flwr-superlink` restarted (pinning a stale port-forward to a draining pod), or the `127.0.0.1:19093` port-forward to `ClusterIP` `svc/flwr-server-service:9093` closed after ~20 minutes. | Verify `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) covers every edge cluster's egress range and confirm `${SUPERLINK_ILB_IP}:9092` reachability, check `:9094` readiness on `flwr-supernode`, wait for one non-terminating `flwr-superlink` pod, restart `kubectl port-forward svc/flwr-server-service 19093:9093`, and confirm `2` online `SuperNode`s via `flwr supernode list gke-superlink`.                                    |
 | `ClientApp.fit()` fails with missing `/mnt/models/edge-data/store-N/train.jsonl`                                                                                                                                                              | Raw edge training data is staged out of band onto each edge cluster PVC rather than committed to Git or `FleetPackage`.                                                                                                                                                                                                                                                                                        | Run `scripts/stage_store_training_data.sh --store all` (or `kubectl cp` for onboarded edge clusters `3+`) and confirm the SHA-256 digest on `/mnt/models/edge-data/store-N/train.jsonl`.                                                                                                                                                                                                                                                    |
 | `gcloud beta container fleet config-management status` reports `NOT_INSTALLED` false negative                                                                                                                                                 | Legacy Fleet Config Management status endpoint does not reflect Config Delivery `FleetPackage` `RootSync` state.                                                                                                                                                                                                                                                                                               | Query `gcloud container fleet packages rollouts list` and `kubectl get rootsyncs.configsync.gke.io -n config-management-system` on each cluster instead.                                                                                                                                                                                                                                                                                    |
+| `gcloud container fleet memberships` command fails with `NOT_FOUND` for an edge or central cluster                                                                                                                                            | Central GKE memberships register regionally (`--location="${REGION}"`), whereas Distributed Cloud software only edge memberships register globally (`--location=global`).                                                                                                                                                                                                                                      | Pass `--location=global` for Distributed Cloud software only edge clusters and `--location="${REGION}"` for the central GKE aggregator, or run `gcloud container fleet memberships list --project="${PROJECT_ID}"` to verify locations.                                                                                                                                                                                                     |
 
 <!-- mdformat on -->
 
@@ -1239,11 +1279,15 @@ rm -rf "${SOLUTION_HOME}/fab-stage" "${SOLUTION_HOME}/round0-seed" "${SOLUTION_H
 
 ## What's next
 
-- [Solution Reference Architecture (SRA)](../README.md): architecture diagram,
-  component inventory, GPU VRAM sizing formula, security model, and design
-  decisions.
-- [Solution Reference Implementation (SRI)](reference-implementation.md): Phase
-  A baseline prerequisites, platform deployment, baseline verification, and full
-  infrastructure clean up.
-- [Distributed Cloud software only documentation](https://cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs)
-  and [Flower framework documentation](https://flower.ai/docs/framework/).
+- **[Solution Reference Implementation (SRI)](reference-implementation.md):**
+  Review Phase A baseline prerequisites, platform deployment, baseline
+  verification, and full infrastructure clean up.
+- **[Solution Reference Architecture (SRA)](../README.md):** Review the
+  architecture diagram, component inventory, GPU VRAM sizing rules, security
+  model, and infrastructure design decisions.
+- **[Open model serving on Distributed Cloud software only](https://docs.cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs/solutions/open-model-serving-sw-only):**
+  Review the prerequisite vLLM serving cluster deployment, implementation, and
+  GPU sizing.
+- **[Flower framework documentation](https://flower.ai/docs/framework/):**
+  Review SuperLink, SuperNode, SuperExec, and Flower App Bundle (`.fab`)
+  architecture and runtime concepts.
