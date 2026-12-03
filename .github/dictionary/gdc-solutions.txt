@@ -16,6 +16,7 @@ aname
 anthos
 anthosaudit
 anthosconfigmanagement
+apiextensions
 apigee
 apigeeconnect
 apigeedatastore
@@ -87,6 +88,7 @@ crds
 creds
 ctxt
 cuda
+customresourcedefinition
 daemonset
 dbname
 dcgm
@@ -96,6 +98,7 @@ devcontainer
 devcontainers
 devnull
 dockerconfigjson
+dockerfiles
 dockerio
 dotall
 dryrun
