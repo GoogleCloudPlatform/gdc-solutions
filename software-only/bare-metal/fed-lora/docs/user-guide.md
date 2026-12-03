@@ -26,16 +26,21 @@ Delivery `FleetPackage` resources decouple core platform components (`vLLM`,
 `SuperLink`, `SuperNode`, `SuperExec`) from Flower App Bundles (`.fab`) that
 fine-tune and update LoRA adapters at the serving layer.
 
-This **Phase B** user guide operates the Flower application and MLOps lifecycle
-atop the **Phase A** platform deployed in the
+This Solution User Guide covers **Phase B** of the federated learning solution
+on Distributed Cloud software only: the Flower application and MLOps lifecycle.
+It runs on top of the **Phase A** platform deployed in the
 [Solution Reference Implementation (SRI)](reference-implementation.md). All
 Flower application files, configuration templates, and scripts linked below live
 in the
 [companion GitHub repository (`GoogleCloudPlatform/gdc-solutions`)](https://github.com/GoogleCloudPlatform/gdc-solutions/tree/main/software-only/bare-metal/fed-lora)
-(`software-only/bare-metal/fed-lora` on `main`). Clone them into your private
-GitOps copy during the SRI. Workflows are demonstrated with a sample Flower app
-simulating a text open-weight model (for example, Gemma 4,
-`google/gemma-4-E2B-it`) across two retail stores.
+(`software-only/bare-metal/fed-lora` on `main`). During
+[Seed the private GitOps repository and replace placeholders](reference-implementation.md#seed-the-private-gitops-repository-and-replace-placeholders)
+in the SRI, you already copied these files into your workstation's private
+GitOps repository and hydrated their placeholders. You do not need to copy them
+again; run the commands in this guide directly from that local copy. Workflows
+are demonstrated with a sample Flower app simulating a text open-weight model
+(for example, Gemma 4, `google/gemma-4-E2B-it`) across two retail stores in a
+retail edge use case.
 
 This guide covers:
 
@@ -47,14 +52,14 @@ This guide covers:
   structured logs in Cloud Monitoring and Cloud Logging.
 - Managing adapter lifecycle resets, `.fab` upgrades, `FleetPackage` manifest
   upgrades and forward rollbacks, out-of-band dataset refreshes, edge cluster
-  onboarding, and node cost control.
+  onboarding, and idle-window node power-down and restart.
 
 For topology, GPU memory sizing, security boundaries, and design trade-offs, see
 **Architecture and design** in the
 [Solution Reference Architecture (SRA)](../README.md#architecture-and-design).
 
 <!-- prettier-ignore -->
-> [!NOTE]
+> [!IMPORTANT]
 > The sample Flower app and configurations in this guide are intended for
 > proof-of-concept demonstration and functional validation, not for production
 > use as-is. Open-source components such as Flower rely on community support.
@@ -76,10 +81,9 @@ For topology, GPU memory sizing, security boundaries, and design trade-offs, see
   `fed-lora-poc` and `fed-lora-aggregator`, `roles/gkehub.gatewayEditor` for
   Connect Gateway access, and `roles/storage.objectUser` on
   `gs://${GCS_BUCKET}`.
-- **Platform Administrator:** `roles/configdelivery.admin`,
-  `roles/gkehub.editor`, and `roles/compute.instanceAdmin.v1` to update
-  `FleetPackage` tags, label edge cluster memberships, and stop or start edge
-  host nodes.
+- **Platform Administrator:** `roles/configdelivery.admin` and
+  `roles/gkehub.editor` to update `FleetPackage` tags and label edge cluster
+  memberships.
 - **Observability Operator:** `roles/monitoring.dashboardEditor` to create or
   update the Cloud Monitoring dashboard, plus `roles/monitoring.viewer` and
   `roles/logging.viewer` for PromQL and log queries.
@@ -1347,45 +1351,47 @@ natively to `N` edge clusters without hardcoded peer lists.
   page, open **Packages** and confirm `${FLEET_PACKAGE_EDGE}` shows `SYNCED` on
   the onboarded edge cluster.
 
-### Scale down or stop edge nodes to reduce cost
+### Power down and restart edge nodes during idle windows
 
 <!-- prettier-ignore -->
 > [!WARNING]
 > Because Config Sync continuously reconciles `FleetPackage` manifests,
 > imperative `kubectl scale --replicas=0` edits in `fed-lora-poc` are reverted
-> automatically unless pushed via GitOps. In lab or cloud environments running
-> edge nodes on Compute Engine VMs, stop the edge host VMs during idle windows
-> to halt compute charges.
+> automatically unless pushed via GitOps. Power off edge nodes through your
+> hardware or operating-system procedure during idle windows; Kubernetes state
+> and the shared model volume persist on local disk.
 
-When restarting stopped edge host VMs, account for startup sequencing:
+When restarting powered-off edge nodes, account for startup sequencing:
 
-- **Connect Gateway discovery cache:** Allow a couple of minutes after VM boot
-  for `gke-connect-agent` to reconnect before running `kubectl`; pass
+- **Connect Gateway discovery cache:** Allow a couple of minutes after node
+  power-on for `gke-connect-agent` to reconnect before running `kubectl`; pass
   `--cache-dir="$(mktemp -d)"` if partial discovery entries appear under
   `~/.kube/cache/discovery/connectgateway.googleapis.com_443/`.
 - **Pull-secret refresh and GPU advertisement:** `CronJob/ar-pull-refresher`
-  catches up automatically after boot, and `nvidia-device-plugin` advertises the
-  time-sliced `allocatable.nvidia.com/gpu` capacity (example `replicas: 2`)
-  shortly afterward.
+  catches up automatically after node power-on, and `nvidia-device-plugin`
+  advertises the time-sliced `allocatable.nvidia.com/gpu` capacity (example
+  `replicas: 2`) shortly afterward.
 - **Model initialization and pre-shutdown pods:** Pre-shutdown GPU pods can
   remain as harmless `UnexpectedAdmissionError` records while each `ReplicaSet`
   starts `1/1 Running` replacements. Because `vllm-gemma4` reports `1/1 Ready`
   before TCP `8000` (`vLLM` serving API) finishes loading weights, allow several
   minutes and poll `GET /v1/models` before launching a round.
 
-1. [Workstation] In VM-hosted environments, stop idle edge VMs or start them and
-   allow time for `gke-connect-agent` to reconnect before running `kubectl`:
+1. [Workstation] Before powering off, confirm no federated run is in progress,
+   then power off the edge node using your hardware procedure. After power-on,
+   check that each edge cluster node reports `Ready`:
 
 ```bash
-# Stop edge GPU host VMs (halting GPU compute charges; boot disks and alias IPs persist)
-# gcloud compute instances stop STORE1_VM_NAME STORE2_VM_NAME --zone="${ZONE}" --project="${PROJECT_ID}"
-
-# Start edge GPU host VMs and wait for gke-connect-agent to reconnect before Connect Gateway kubectl queries
-# gcloud compute instances start STORE1_VM_NAME STORE2_VM_NAME --zone="${ZONE}" --project="${PROJECT_ID}"
-# sleep 90
+KUBE_CACHE_DIR="$(mktemp -d)"
+for ctx in store-1-ctx store-2-ctx; do
+  kubectl --context="${ctx}" --cache-dir="${KUBE_CACHE_DIR}" get nodes
+  kubectl --context="${ctx}" --cache-dir="${KUBE_CACHE_DIR}" \
+      wait --for=condition=Ready node --all --timeout=10m
+done
+rm -rf "${KUBE_CACHE_DIR}"
 ```
 
-Confirm VM instances reach `RUNNING` before proceeding to step 2.
+Confirm every edge cluster node reports `Ready` before proceeding to step 2.
 
 2. [Workstation] Wait for `Deployment/flwr-trainer` and
    `Deployment/flwr-supernode` readiness, poll `GET /v1/models` on TCP `8000`
@@ -1430,9 +1436,8 @@ workers as `online`.
 [Cloud Console Verification] In the Google Cloud console, confirm:
 
 - On the
-  [Compute Engine > VM instances](https://console.cloud.google.com/compute/instances)
-  page, confirm edge host VMs show `TERMINATED` while stopped and `RUNNING`
-  after restart.
+  [Kubernetes Engine > Clusters](https://console.cloud.google.com/kubernetes/list/overview)
+  page, confirm both edge clusters show as connected and healthy.
 - Open
   [Monitoring > Metrics Explorer](https://console.cloud.google.com/monitoring/metrics-explorer),
   switch to the **PromQL** tab, and run `max by (cluster) (DCGM_FI_DEV_FB_USED)`
@@ -1454,7 +1459,6 @@ max by (cluster) (DCGM_FI_DEV_FB_USED)
 | Edge node reports `allocatable.nvidia.com/gpu` as `1` or `0` instead of the expected slice count (example `2`, leaving `flwr-trainer` `Pending` on `Insufficient nvidia.com/gpu`)                                                                                     | Phase A [`prerequisites/gpu-time-slicing/`](../prerequisites/gpu-time-slicing) (example `replicas: 2` default for single-GPU nodes) was not applied on `ClusterPolicy/cluster-policy`, or Blackwell GPUs lack the open kernel module (`driver.kernelModuleType=open` on driver `595.91.07`).                                                                                                                                                                                | Verify Phase A `kubectl apply -k prerequisites/gpu-time-slicing` applied `ConfigMap/time-slicing-config` and `ClusterPolicy/cluster-policy` in namespace `gpu-operator`; if `1` is still reported, restart `DaemonSet/nvidia-device-plugin-daemonset` in `gpu-operator`.                                                                                                                                                                                      |
 | Pre-shutdown GPU pods show `UnexpectedAdmissionError` after an edge node stop/start, Connect Gateway `kubectl` returns `memcache.go:265` discovery errors right after boot, or `vllm-gemma4` is `1/1 Ready` while TCP `8000` (`vLLM` serving API) refuses connections | `gke-connect-agent` needs time to reconnect after boot (early queries can write partial discovery cache files), kubelet rejects pre-shutdown GPU pods before `nvidia-device-plugin` advertises time-sliced `nvidia.com/gpu` capacity (example `2`), and `vllm-gemma4` finishes loading weights on TCP `8000` after Kubernetes marks the pod `1/1 Ready`.                                                                                                                    | Wait for `gke-connect-agent` to reconnect before running `kubectl` (pass `--cache-dir="$(mktemp -d)"` or clear `~/.kube/cache/discovery/connectgateway.googleapis.com_443/` if discovery errors persist), allow several minutes while polling `GET /v1/models` until TCP `8000` returns `200 OK`, and prune `Failed` records with `kubectl delete pod --field-selector=status.phase==Failed -n fed-lora-poc`.                                                 |
 | `ClientApp` / `flwr-trainer` receives HTTP `404` (or `403`) calling `/sleep` or `/wake_up`, or `vllm-gemma4` stays asleep (`503` on inference)                                                                                                                        | `VLLM_SERVER_DEV_MODE=1` or `--enable-sleep-mode` is missing on `vllm-gemma4`, `allow-vllm-ingress` `NetworkPolicy` blocks the caller, or `flwr-trainer` exited abnormally before `try/finally` or its orphan wake-up watchdog (`VLLM_WATCHDOG_WAKE_UP`) could call `/wake_up`.                                                                                                                                                                                             | Confirm `--enable-sleep-mode` and `VLLM_SERVER_DEV_MODE="1"` on `Deployment/vllm-gemma4` (`ClusterIP` on TCP `8000` protected by `allow-vllm-ingress`). From `Deployment/flwr-trainer`, check `curl -s http://vllm-service.fed-lora-poc.svc.cluster.local:8000/is_sleeping`, and if sleeping send `curl -s -X POST http://vllm-service.fed-lora-poc.svc.cluster.local:8000/wake_up -H 'Content-Type: application/json' -d '{"tags":["weights","kv_cache"]}'`. |
-| Starting a Spot GPU edge VM fails with `ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS`                                                                                                                                                                                    | Transient zonal Spot GPU capacity stockout (`state:STOCKOUT`), distinct from project `QUOTA_EXCEEDED` on `preemptible_nvidia_rtx_pro_6000_gpus`.                                                                                                                                                                                                                                                                                                                            | Check quota via `gcloud alpha quotas info list --service=compute.googleapis.com --project="${PROJECT_ID}"` (do not pass `--limit`, which crashes `gcloud alpha quotas`), and retry `gcloud compute instances start` with backoff rather than migrating zones because single-node or three-node edge cluster VMs are bound to zonal disks and alias IPs.                                                                                                       |
 | `flwr supernode list gke-superlink` shows `0` online nodes, `flwr run` hangs, or `SuperLink` is unreachable (a port-forward timeout error)                                                                                                                            | `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) on Internal `LoadBalancer` `Service/flwr-superlink-service` (TCP `9092`, Fleet API only) omits the edge cluster egress range, GCE Enforcer deleted an unrestricted `0.0.0.0/0` rule on TCP `9092`, `flwr-superlink` restarted (pinning a stale port-forward to a draining pod), or the `127.0.0.1:19093` port-forward to `ClusterIP` `Service/flwr-server-service` (TCP `9093`, Control API) closed after idle timeout. | Verify `spec.loadBalancerSourceRanges` (`YOUR_STORE_CIDR`) covers every edge cluster's egress range and confirm `${SUPERLINK_ILB_IP}:9092` reachability, check TCP `9094` (ClientAppIo API) readiness on `flwr-supernode`, wait for one non-terminating `flwr-superlink` pod, restart `kubectl port-forward svc/flwr-server-service 19093:9093`, and confirm `online` `SuperNode` workers via `flwr supernode list gke-superlink`.                            |
 | `ClientApp.fit()` fails with missing `/mnt/models/edge-data/store-N/train.jsonl`                                                                                                                                                                                      | Raw edge training data is staged out of band onto each edge cluster PVC rather than committed to Git or `FleetPackage`.                                                                                                                                                                                                                                                                                                                                                     | Run [`scripts/stage_store_training_data.sh`](../scripts/stage_store_training_data.sh) with `--store all` (or `kubectl cp` for onboarded edge clusters `3+`) and confirm the SHA-256 digest on `/mnt/models/edge-data/store-N/train.jsonl`.                                                                                                                                                                                                                    |
 | `gcloud beta container fleet config-management status` reports `NOT_INSTALLED` false negative                                                                                                                                                                         | Legacy Fleet Config Management status endpoint does not reflect Config Delivery `FleetPackage` `RootSync` state.                                                                                                                                                                                                                                                                                                                                                            | Query `gcloud container fleet packages rollouts list` and `kubectl get rootsyncs.configsync.gke.io -n config-management-system` on each cluster instead.                                                                                                                                                                                                                                                                                                      |
