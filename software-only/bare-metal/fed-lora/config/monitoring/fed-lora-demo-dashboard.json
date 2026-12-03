@@ -19,7 +19,7 @@
       {
         "height": 4,
         "widget": {
-          "title": "vLLM request latency (p95) by edge cluster",
+          "title": "vLLM request rate and latency (p95) by edge cluster",
           "xyChart": {
             "chartOptions": {
               "mode": "COLOR"
@@ -40,8 +40,20 @@
                 "timeSeriesQuery": {
                   "prometheusQuery": "histogram_quantile(0.95, sum by (le, cluster) (rate(vllm:time_to_first_token_seconds_bucket{namespace=\"fed-lora-poc\"}[5m])))"
                 }
+              },
+              {
+                "legendTemplate": "Requests per second (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y2",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (cluster) (rate(vllm:request_success_total{namespace=\"fed-lora-poc\"}[5m]))"
+                }
               }
             ],
+            "y2Axis": {
+              "label": "Requests per second",
+              "scale": "LINEAR"
+            },
             "yAxis": {
               "label": "Seconds",
               "scale": "LINEAR"
