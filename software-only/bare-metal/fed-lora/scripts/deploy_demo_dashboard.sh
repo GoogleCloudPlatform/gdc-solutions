@@ -16,9 +16,10 @@
 # ==============================================================================
 # Edge-to-Cloud Federated Learning (Fed-LoRA) PoC - Cloud Monitoring Dashboard Deployer
 # ==============================================================================
-# Idempotently creates or updates the 4-Quadrant Google Cloud Monitoring Live
-# Demo Dashboard (`GDC Software-Only Federated LoRA (FedLoRA) Live Demo Dashboard (v2.1.13)`)
-# in `YOUR_PROJECT_ID` from `config/monitoring/fed-lora-demo-dashboard.json`.
+# Idempotently creates or updates the Cloud Monitoring dashboard
+# (`Federated Learning for Edge AI (Fed-LoRA)`) in `YOUR_PROJECT_ID` from
+# `config/monitoring/fed-lora-demo-dashboard.json`. Sections: federated learning,
+# edge serving, GPU (NVIDIA DCGM Exporter), Flower and serving pod resources, logs.
 #
 # Usage:
 #   ./scripts/deploy_demo_dashboard.sh [--project PROJECT_ID] [--dry-run]
