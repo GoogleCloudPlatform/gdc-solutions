@@ -79,9 +79,9 @@ open-source components such as Flower.
 > **SRA versus SRI/SUG scope:** This SRA defines topology, Flower roles, VRAM
 > sizing, security boundaries, and trade-offs. See the
 > [SRI](docs/reference-implementation.md) for Phase A deployment and the
-> [SUG](docs/user-guide.md) for Phase B MLOps. For cluster prerequisites, see
-> [Open model serving on Distributed Cloud software
-> only](https://docs.cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs/solutions/open-model-serving-sw-only).
+> [SUG](docs/user-guide.md) for Phase B MLOps. For cluster and GPU
+> prerequisites, see **Before you begin** in the
+> [SRI](docs/reference-implementation.md#before-you-begin).
 
 <!-- prettier-ignore -->
 > [!WARNING]
@@ -558,9 +558,6 @@ exposure.
 - **[Solution User Guide (SUG)](docs/user-guide.md):** Package and run Phase B
   Flower App Bundles, validate federated learning rounds and canary promotion,
   monitor fleet telemetry, and execute Day-2 upgrades and rollbacks.
-- **[Open model serving on Distributed Cloud software only](https://docs.cloud.google.com/kubernetes-engine/distributed-cloud/bare-metal/docs/solutions/open-model-serving-sw-only):**
-  Review the prerequisite vLLM serving cluster deployment, implementation, and
-  GPU sizing.
 - **[Flower framework documentation](https://flower.ai/docs/framework/):**
   Review SuperLink, SuperNode, SuperExec, and Flower App Bundle (`.fab`)
   architecture and runtime concepts.

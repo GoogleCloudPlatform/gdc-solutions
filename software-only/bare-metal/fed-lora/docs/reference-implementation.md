@@ -1542,9 +1542,6 @@ console URL.
 select **Federated Learning for Edge AI (Fed-LoRA)**, and confirm all five
 sections render:
 
-- **Federated learning:** Loss, round, canary pass ratio, promotions, payload
-  size, and phase duration charts load (`fed_lora_current_round` shows `0` for
-  the aggregator before Phase B runs).
 - **Edge serving:** `vLLM` KV-cache usage and sleep state show data for both
   edge clusters; request latency charts populate after inference traffic runs.
 - **GPU (NVIDIA DCGM Exporter):** GPU utilization, memory copy utilization,
@@ -1553,6 +1550,9 @@ sections render:
 - **Flower and serving pod resources:** CPU, memory, and restarts show data for
   `flwr-supernode`, `flwr-trainer`, and `vllm-openai` on both edge clusters and
   `flwr-superlink` on the aggregator.
+- **Federated learning:** Loss, round, canary pass ratio, promotions, payload
+  size, and phase duration charts load (`fed_lora_current_round` shows `0` for
+  the aggregator before Phase B runs).
 - **Logs:** The structured logs panel queries `k8s_container` events carrying
   `event_type` across `fed-lora-poc` and `fed-lora-aggregator` (populated during
   federated learning rounds).
