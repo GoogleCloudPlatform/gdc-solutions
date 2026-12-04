@@ -87,16 +87,16 @@ open-source components such as Flower.
 > [!WARNING]
 > **Disclaimer:** This is not an officially supported Google product. This
 > project and solution guide are provided for architectural evaluation,
-> reference, and educational purposes only, on a best-effort basis, with no
-> official support and no service level agreement (SLA), and are not eligible
-> for the [Google Open Source Software Vulnerability Rewards
+> reference, and educational purposes only on a best-effort basis. They carry no
+> official support or service level agreement (SLA), and are not eligible for
+> the [Google Open Source Software Vulnerability Rewards
 > Program](https://bughunters.google.com/open-source-security). This solution
-> does not include model weights: you must obtain any model you deploy yourself
-> and comply with its upstream license (for example, the [Gemma Terms of
-> Use](https://ai.google.dev/gemma/terms) before deploying Gemma 4 weights in
-> your environment). Organizations planning a deployment must independently
-> analyze, test, and validate all sizing, availability, security, and
-> operational considerations against their specific production requirements.
+> excludes model weights: obtain any model you deploy yourself and comply with
+> its upstream license (`google/gemma-4-E2B-it` is ungated under the [Apache
+> License 2.0](https://ai.google.dev/gemma/docs/gemma_4_license)). Organizations
+> planning a deployment must independently analyze, test, and validate all
+> sizing, availability, security, and operational considerations against their
+> specific production requirements.
 
 ### Features and capabilities
 
@@ -153,8 +153,9 @@ infrastructure from versioned Phase B ML logic:
   seeding, merging, and consensus on GKE, while ClientApp runs sleep, QLoRA,
   wake-up, and canary probes at the edge.
 - **Flower App Bundle (`.fab`):** Packages ServerApp, ClientApp, and run
-  configuration into a compact archive (typically a few hundred KB). Operators
-  submit `.fab` bundles via `flwr run` without rebuilding multi-GB CUDA images.
+  configuration into a compact archive (typically a few hundred KB),
+  hash-addressed and unsigned in PoC mode. Operators submit `.fab` bundles via
+  `flwr run` without rebuilding multi-GB CUDA images.
 
 ### Components
 
@@ -195,9 +196,11 @@ A platform deployment):**
 cloud services):**
 
 - **`flwr-superlink` (`Deployment`, `Service`, Phase A):** CPU hub
-  (`flwr/superlink:1.36.0`, `fl-superlink`) exposing Fleet API (9092) on an
-  internal `LoadBalancer`, Control API (9093) on `ClusterIP`
-  `flwr-server-service`, and port 9100 metrics.
+  (`flwr/superlink:1.36.0`, `fl-superlink`) behind central `NetworkPolicy`
+  isolation. Internal `LoadBalancer` `flwr-superlink-service`
+  (`externalTrafficPolicy: Local`) exposes Fleet API (9092) only; Control API
+  (9093) binds strictly to pod loopback (`127.0.0.1:9093`), alongside port 9100
+  metrics.
 - **Flower ServerApp (`apps/fed-lora` `.fab`, Phase B):** Drives Round-0
   seeding, adapter merging, candidate staging, and consensus across N edge
   clusters.
@@ -225,8 +228,8 @@ The numbered callouts trace platform rollout and one federated round:
 
 1. **GitOps rollout and bundle dispatch (1, 1a–1c):** Config Delivery selects
    overlays by `store` label and syncs via `RootSync`. In Phase B, `flwr run`
-   submits the `.fab` bundle to `ClusterIP` `flwr-server-service` (port 9093)
-   via port-forward, seeding Round-0 LoRA-B weights.
+   submits the `.fab` bundle to `deploy/flwr-superlink` loopback port 9093 via
+   `kubectl port-forward`, seeding Round-0 LoRA-B weights.
 2. **Sleep handoff and local QLoRA (2a–2d, 3):** SuperLink queues tasks via
    SuperNode (9094) to SuperExec in `flwr-trainer`. The ephemeral ClientApp
    triggers vLLM Level-1 sleep (8000), runs QLoRA on `train.jsonl`, wakes vLLM
@@ -237,10 +240,11 @@ The numbered callouts trace platform rollout and one federated round:
 4. **Central adapter merge (4):** ServerApp merges incoming LoRA-B deltas on
    CPU-only GKE nodes while preserving asymmetric site knowledge.
 5. **Canary quarantine and consensus (5):** ServerApp stages candidates in
-   `checkpoints/candidate/round-N/` without altering serving. Edge nodes run
-   edge-local canary evaluation; only unanimous fleet consensus publishes
-   `checkpoints/promoted/` and `checkpoints/round-N/` (failing closed
-   otherwise).
+   `checkpoints/candidate/round-N/` without altering serving. Edge nodes write
+   detailed canary reports locally and send only aggregate counts and ratios.
+   Unanimous unique-node consensus publishes `checkpoints/promoted/` and
+   `checkpoints/round-N/`, failing closed on publish or quorum errors while
+   preserving committed adapters.
 6. **Promotion and live hot-swap (6a–6b):** A promotion-sync round dispatches
    the verdict to all edge clusters, which commit the adapter on `/mnt/models`
    and perform a sub-second hot-swap in vLLM (8000). See
@@ -300,7 +304,7 @@ communities.
 | **GKE, Fleet Config Delivery, and Cloud Storage**     | Customer (with Google Product-level Support) | Google operates managed cloud control planes and services under product SLA; customer configures clusters, IAM, `FleetPackage`s, and buckets                             |
 | **Reference `Fed-LoRA` package and docs**             | Google (best-effort Apache-2.0 PoC)          | No product SLA on sample PoC code; customer owns private Git copy and integrator adapts templates                                                                        |
 | **Open-source FL, serving, and PEFT frameworks**      | Customer (OSS community / ISV)               | Open-source frameworks built into customer Artifact Registry containers and app bundles; enterprise software support for Flower can be sought from the ISV (Flower Labs) |
-| **Open-weight models and edge datasets**              | Customer                                     | Customer accepts model license terms and governs local data confidentiality, quality, and canary policy                                                                  |
+| **Open-weight models and edge datasets**              | Customer                                     | Customer obtains model weights under upstream license terms (such as Apache 2.0 for Gemma 4) and governs local data confidentiality, quality, and canary policy          |
 | **Cloud Monitoring, Cloud Logging, and collectors**   | Joint                                        | Google operates Managed Service for Prometheus backends; customer manages dashboards and alerts                                                                          |
 | **Production hardening (mTLS, SecAgg+, HA)**          | Customer / Integrator                        | Out-of-scope PoC non-goal; engage Google sales and support for GCP products and OSS/ISV for FL                                                                           |
 
@@ -396,16 +400,21 @@ communities.
 
 ### Security and compliance
 
-- **Edge data-residency boundary:** Raw datasets remain on local edge storage
-  and never enter GitOps, logs, or Cloud Storage; outbound traffic carries only
-  adapter updates and metrics.
+- **Edge data-residency boundary:** Raw datasets and detailed canary reports
+  stay on local edge storage (`/mnt/models/canary-reports/`) and never enter
+  GitOps, logs, or Cloud Storage. Outbound traffic carries only adapter updates
+  and aggregate counts and ratios, with redacted application logs.
 - **Least-privilege keyless identities:** Fleet Workload Identity Federation
   eliminates static keys; edge trainers get read-only checkpoint access while
   only the central hub writes checkpoints.
 - **Network isolation and PoC posture:** Edge clusters connect outbound over
-  gRPC to a CIDR-restricted GKE internal LoadBalancer, while Control API and
-  edge vLLM stay cluster-internal behind default-deny network policies. In this
-  PoC, the cluster-internal vLLM endpoint has no TLS or authentication.
+  gRPC to a CIDR-restricted GKE internal LoadBalancer
+  (`externalTrafficPolicy: Local`, port 9092 only) guarded by central
+  default-deny `NetworkPolicy` rules (`allow-superlink-fleet-ingress`,
+  `allow-superlink-metrics-ingress`). The Control API binds strictly to pod
+  loopback (`127.0.0.1:9093`, GKE RBAC port-forward only), and edge vLLM stays
+  cluster-internal behind default-deny policies. In this PoC, the
+  cluster-internal vLLM endpoint has no TLS or authentication.
 - **Production hardening (documented non-goal):** Flower gRPC mTLS, SuperNode
   auth, SecAgg+, differential privacy, vLLM TLS/auth, and HA SuperLink state are
   PoC non-goals, not Phase 2 commitments. Implement them before production.
@@ -501,21 +510,25 @@ must coordinate rounds without inbound edge pinholes or public job-submission
 exposure.
 
 - **Selected option:**
-  - Central CPU-only SuperLink on regional GKE exposing Fleet API (9092) on a
-    CIDR-restricted internal `LoadBalancer` for outbound edge gRPC, with Control
-    API (9093) `ClusterIP`-only.
+  - Central CPU-only SuperLink on regional GKE behind central default-deny
+    `NetworkPolicy` rules, exposing Fleet API (9092) only on a CIDR-restricted
+    internal `LoadBalancer` (`externalTrafficPolicy: Local`).
+  - Control API (9093) bound strictly to pod loopback (`127.0.0.1:9093`) with no
+    Kubernetes `Service`, accessed via GKE RBAC-gated `kubectl port-forward`.
 - **Rationale:**
   - Outbound gRPC traverses private VPN or Interconnect links with zero inbound
     edge firewall pinholes.
-  - Keeping Control API `ClusterIP`-only restricts run submission to operators
-    with GKE RBAC via port-forward.
+  - Binding Control API to pod loopback with central default-deny
+    `NetworkPolicy` rules blocks lateral cluster access and restricts run
+    submission to operators with GKE RBAC via port-forward.
 - **Possible alternatives to be considered:**
   - _Inbound hub-to-edge push:_ Viable in flat corporate networks with
     bidirectional routing; not selected because most edge firewalls prohibit
     inbound WAN pinholes.
-  - _Public LoadBalancer or exposed Control API:_ Simplifies lab access without
-    private routing; not selected because public federation or job-submission
-    endpoints widen the attack surface.
+  - _Public LoadBalancer or cluster-reachable Control API Service:_ Simplifies
+    lab access without private routing or port-forwarding; not selected because
+    network-reachable federation or job-submission endpoints widen the attack
+    surface.
 
 ## Assumptions and limitations
 
@@ -528,13 +541,16 @@ exposure.
   `GoogleCloudPlatform/gdc-solutions` (`software-only/bare-metal/fed-lora/`),
   never a public fork, for Config Delivery sync.
 - **Private WAN and model access:** Edge clusters have private routing (VPN or
-  Interconnect) to the GKE internal LoadBalancer (9092), HTTPS egress to Google
-  Cloud APIs, and accepted model terms.
+  Interconnect) to the GKE internal LoadBalancer (9092) and HTTPS egress to
+  Google Cloud APIs. Operators obtain model weights directly under each model's
+  upstream license (`google/gemma-4-E2B-it` is ungated under Apache License
+  2.0).
 
 ### Limitations
 
-- **Validated GPU SKU:** Lab validation uses 1× NVIDIA RTX PRO 6000 Blackwell
-  (96 GB) per edge node; qualify other GPUs by served model size via
+- **Validated hardware and scale:** Federation logic supports N edge clusters;
+  live lab validation uses two edge clusters with 1× NVIDIA RTX PRO 6000
+  Blackwell (96 GB) each. Qualify other GPUs by served model size via
   [Hardware constraints](#hardware-constraints).
 - **Brief serving pause:** Single-GPU nodes briefly pause inference during sleep
   training rounds (under a minute in the reference lab); schedule off-peak or

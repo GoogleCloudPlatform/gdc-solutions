@@ -57,6 +57,7 @@ certfile
 cfgs
 chdir
 checkpointing
+checksummed
 chgrp
 cicd
 clientapp
