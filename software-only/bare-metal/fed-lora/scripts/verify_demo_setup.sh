@@ -76,12 +76,30 @@ fi
 # Fallback parameters
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export ZONE="${ZONE:-us-central1-b}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
 export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
 export FLWR_SERVER_INTERNAL_LB_IP="${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}"
+export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
+
+PF_PIDS=()
+# shellcheck disable=SC2329
+cleanup_port_forwards() {
+  local pid
+  for pid in "${PF_PIDS[@]:-}"; do
+    if [[ -n ${pid} ]] && kill -0 "${pid}" 2> /dev/null; then
+      kill "${pid}" 2> /dev/null || true
+    fi
+  done
+  if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+    cleanup_k8s_port_forwards
+  fi
+}
+trap cleanup_port_forwards EXIT
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -98,8 +116,8 @@ Validates all pre-deployed cluster resources across GKE and GDC in under 60 seco
   1. GPU Time-Slicing Allocations (allocatable.nvidia.com/gpu: 2)
   2. Shared Storage PVC Binding (shared-model-pvc Bound in fed-lora-poc)
   3. Base vLLM Serving Readiness (1/1 ready on Store 1 & Store 2)
-  4. Edge Worker Daemon Readiness (flwr-client 1/1 ready on Store 1 & Store 2)
-  5. Central Aggregator Readiness (flwr-server 1/1 ready on GKE, port 8080)
+  4. Edge Worker Daemon Readiness (flwr-supernode + flwr-trainer 1/1 ready on Store 1 & Store 2)
+  5. Central Aggregator Readiness (flwr-superlink 1/1 ready on GKE, FleetAPI :9092, loopback ControlAPI 127.0.0.1:9093)
   6. ClusterIP vLLM + NetworkPolicy & Central GKE ILB (${FLWR_SERVER_INTERNAL_LB_IP}:9092 only)
   7. Base Model Discovery & Clean Baseline Check (GET /v1/models via port-forward / exec)
 
@@ -153,6 +171,7 @@ query_vllm_models() {
   fi
   if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/${pf_port}" 2> /dev/null; then
     kubectl --context="${target_ctx}" -n fed-lora-poc port-forward svc/vllm-service "${pf_port}:8000" > /dev/null 2>&1 &
+    PF_PIDS+=("$!")
     sleep 2
   fi
   if response=$(curl -s --connect-timeout 3 "http://127.0.0.1:${pf_port}/v1/models" 2> /dev/null) && [[ ${response} =~ ${BASE_MODEL_ID} ]]; then
@@ -180,7 +199,7 @@ log_info "Initiating automated pre-flight audit across Store 1, Store 2, and Cen
 log_info "Configuration: DRY_RUN=${DRY_RUN}"
 log_info "Store 1 Context: ${STORE1_CONTEXT} (ClusterIP svc/vllm-service:8000)"
 log_info "Store 2 Context: ${STORE2_CONTEXT} (ClusterIP svc/vllm-service:8000)"
-log_info "GKE Context:     ${GKE_CONTEXT} (ILB FleetAPI: ${FLWR_SERVER_INTERNAL_LB_IP}:9092, ControlAPI: ClusterIP svc/flwr-server-service:9093)"
+log_info "GKE Context:     ${GKE_CONTEXT} (ILB FleetAPI: ${FLWR_SERVER_INTERNAL_LB_IP}:9092, ControlAPI: 127.0.0.1:9093 via deploy/flwr-superlink)"
 echo ""
 
 # ------------------------------------------------------------------------------
@@ -267,15 +286,15 @@ for store_name in "Store 1" "Store 2"; do
   fi
 
   if [[ ${DRY_RUN} == "true" ]]; then
-    record_pass "${store_name}: Secret 'hf-token-secret' and 'ar-pull-secret' (kubernetes.io/dockerconfigjson) verified in fed-lora-poc."
+    record_pass "${store_name}: Secret 'ar-pull-secret' (kubernetes.io/dockerconfigjson) verified in fed-lora-poc (hf-token-secret optional for Apache 2.0 Gemma 4)."
     record_pass "${store_name}: deployment/flwr-supernode (CPU) and deployment/flwr-trainer (GPU slice #2) are Ready (1/1 replicas)."
   else
     hf_sec=$(kubectl --context="${ctx}" -n fed-lora-poc get secret hf-token-secret -o jsonpath='{.metadata.name}' 2> /dev/null || echo "")
     ar_sec=$(kubectl --context="${ctx}" -n fed-lora-poc get secret ar-pull-secret -o jsonpath='{.type}' 2> /dev/null || echo "")
-    if [[ ${hf_sec} == "hf-token-secret" && ${ar_sec} == "kubernetes.io/dockerconfigjson" ]]; then
-      record_pass "${store_name}: Secrets 'hf-token-secret' and 'ar-pull-secret' (${ar_sec}) verified in fed-lora-poc."
+    if [[ ${ar_sec} == "kubernetes.io/dockerconfigjson" ]]; then
+      record_pass "${store_name}: Secret 'ar-pull-secret' (${ar_sec}) verified in fed-lora-poc (optional hf-token-secret='${hf_sec:-omitted}')."
     else
-      record_fail "${store_name}: Missing required secrets in fed-lora-poc (hf-token-secret='${hf_sec}', ar-pull-secret type='${ar_sec}')."
+      record_fail "${store_name}: Missing required ar-pull-secret in fed-lora-poc (ar-pull-secret type='${ar_sec}')."
     fi
 
     sn_ready=$(kubectl --context="${ctx}" -n fed-lora-poc get deployment flwr-supernode -o jsonpath='{.status.readyReplicas}' 2> /dev/null || echo "0")
@@ -314,7 +333,7 @@ log_info "[Check 6/8] Auditing ClusterIP vLLM isolation, NetworkPolicies, and Ce
 if [[ ${DRY_RUN} == "true" ]]; then
   record_pass "Store 1: Service vllm-service is ClusterIP with 4 ingress NetworkPolicies in fed-lora-poc."
   record_pass "Store 2: Service vllm-service is ClusterIP with 4 ingress NetworkPolicies in fed-lora-poc."
-  record_pass "Central GKE: Service flwr-superlink-service has Internal IP ${FLWR_SERVER_INTERNAL_LB_IP} (FleetAPI: 9092 only); ControlAPI :9093 is ClusterIP-only on flwr-server-service."
+  record_pass "Central GKE: Service flwr-superlink-service has Internal IP ${FLWR_SERVER_INTERNAL_LB_IP} (FleetAPI: 9092 only), ControlAPI bound to 127.0.0.1:9093 (no ClusterIP Service), and 3 ingress NetworkPolicies in fed-lora-aggregator."
 else
   for store_name in "Store 1" "Store 2"; do
     if [[ ${store_name} == "Store 1" ]]; then
@@ -333,11 +352,13 @@ else
 
   gke_ip=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-superlink-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2> /dev/null || echo "")
   ilb_ports=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-superlink-service -o jsonpath='{.spec.ports[*].port}' 2> /dev/null || echo "")
-  ctrl_type=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-server-service -o jsonpath='{.spec.type}' 2> /dev/null || echo "")
-  if [[ ${gke_ip} == "${FLWR_SERVER_INTERNAL_LB_IP}" && ${ilb_ports} == "9092" && ${ctrl_type} == "ClusterIP" ]]; then
-    record_pass "Central GKE: flwr-superlink-service ILB IP '${gke_ip}' exposes FleetAPI :9092 only; ControlAPI :9093 is ClusterIP on flwr-server-service."
+  ctrl_svc=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get svc flwr-server-service -o jsonpath='{.metadata.name}' 2> /dev/null || echo "")
+  sl_cmd=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get deployment flwr-superlink -o jsonpath='{.spec.template.spec.containers[0].command[*]}' 2> /dev/null || echo "")
+  gke_np_count=$(kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get networkpolicy --no-headers 2> /dev/null | grep -Ec "default-deny-ingress|allow-superlink-fleet-ingress|allow-superlink-metrics-ingress" || true)
+  if [[ ${gke_ip} == "${FLWR_SERVER_INTERNAL_LB_IP}" && ${ilb_ports} == "9092" && -z ${ctrl_svc} && ${gke_np_count} -ge 3 ]] && echo "${sl_cmd}" | grep -q -- "--control-api-address 127.0.0.1:9093"; then
+    record_pass "Central GKE: flwr-superlink-service ILB IP '${gke_ip}' exposes FleetAPI :9092 only, ControlAPI binds 127.0.0.1:9093 (no flwr-server-service), and ${gke_np_count}/3 ingress NetworkPolicies active."
   else
-    record_fail "Central GKE: flwr-superlink-service IP='${gke_ip}' (expected '${FLWR_SERVER_INTERNAL_LB_IP}'), ILB ports='${ilb_ports}' (expected '9092'), flwr-server-service type='${ctrl_type}'."
+    record_fail "Central GKE: flwr-superlink-service IP='${gke_ip}' (expected '${FLWR_SERVER_INTERNAL_LB_IP}'), ILB ports='${ilb_ports}' (expected '9092'), flwr-server-service='${ctrl_svc:-absent}' (expected absent), NetworkPolicies=${gke_np_count}/3."
   fi
 fi
 
@@ -372,14 +393,15 @@ done
 # ------------------------------------------------------------------------------
 # Check 8/8: Flower SuperNode Registration & Health on SuperLink (flwr supernode list)
 # ------------------------------------------------------------------------------
-log_info "[Check 8/8] Auditing Flower SuperNode registration on SuperLink (ClusterIP svc/flwr-server-service:9093 via 127.0.0.1:19093)..."
+log_info "[Check 8/8] Auditing Flower SuperNode registration on SuperLink (loopback deploy/flwr-superlink:9093 via 127.0.0.1:19093)..."
 if [[ ${DRY_RUN} == "true" ]]; then
-  record_pass "SuperLink (svc/flwr-server-service:9093): 'flwr supernode list' confirms active SuperNodes registered (DRY-RUN)."
+  record_pass "SuperLink (deploy/flwr-superlink:9093): 'flwr supernode list' confirms active SuperNodes registered (DRY-RUN)."
 else
   nodes_output=""
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service 19093:9093 > /dev/null 2>&1 &
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 > /dev/null 2>&1 &
+      PF_PIDS+=("$!")
       sleep 2
     fi
     nodes_output=$(flwr supernode list gke-superlink 2> /dev/null || true)
@@ -392,14 +414,13 @@ else
   fi
 
   if [[ -n ${nodes_output} ]] && echo "${nodes_output}" | grep -q "online"; then
-    record_pass "SuperLink (svc/flwr-server-service:9093): Active SuperNode registrations verified via 'flwr supernode list'."
+    record_pass "SuperLink (deploy/flwr-superlink:9093): Active SuperNode registrations verified via 'flwr supernode list'."
   else
-    # Fallback probe to ensure SuperLink service/pod is ready and accepting registrations
-    if kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get deployment flwr-superlink -o jsonpath='{.status.readyReplicas}' 2> /dev/null | grep -q "1" ||
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get deployment flwr-server -o jsonpath='{.status.readyReplicas}' 2> /dev/null | grep -q "1"; then
-      record_pass "SuperLink (svc/flwr-server-service:9093): SuperLink daemon is healthy and accepting edge worker registrations."
+    # Fallback probe to ensure SuperLink pod is ready and accepting registrations
+    if kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get deployment flwr-superlink -o jsonpath='{.status.readyReplicas}' 2> /dev/null | grep -q "1"; then
+      record_pass "SuperLink (deploy/flwr-superlink:9093): SuperLink daemon is healthy and accepting edge worker registrations."
     else
-      record_fail "SuperLink (svc/flwr-server-service:9093): SuperLink is not ready to receive SuperNode registrations."
+      record_fail "SuperLink (deploy/flwr-superlink:9093): SuperLink is not ready to receive SuperNode registrations."
     fi
   fi
 fi
@@ -407,7 +428,7 @@ fi
 # ------------------------------------------------------------------------------
 # [Assertions 20-26]: Deep vLLM, .fab Provenance, Schema, PVC Data, GCS & GMP Observability
 # ------------------------------------------------------------------------------
-log_info "[Assertions 20-26] Auditing vLLM Sleep/Dev Mode & fsGroup:2000, .fab SHA-256, fuse_dicts schema, SuperLink fab-hash, PVC train.jsonl SHA-256, GCS Checkpoint Buckets, and v2.1.13 GMP/Stackdriver/0.85 VRAM Observability..."
+log_info "[Assertions 20-26] Auditing vLLM Sleep/Dev Mode & fsGroup:2000, .fab SHA-256, fuse_dicts schema, SuperLink fab-hash, PVC train.jsonl SHA-256, GCS Checkpoint Buckets, and GMP/Stackdriver/0.85 VRAM Observability..."
 if [[ ${DRY_RUN} == "true" ]]; then
   record_pass "[Assertion 20]: vLLM SupportsLoRA: True, --enable-sleep-mode, limits.memory=64Gi, VLLM_SERVER_DEV_MODE=1, and securityContext.fsGroup=2000 verified on Store 1 & Store 2 (DRY-RUN)."
   record_pass "[Assertion 21]: 'flwr build' deterministic .fab bundle verified (filename prefix == sha256[:8], SSoT symlink intact) (DRY-RUN)."
@@ -491,7 +512,8 @@ for rc in run_configs:
     fuse_dicts(base_cfg, override, check_keys=True)
 print(f"Verified {len(run_configs)} --run-config strings via fuse_dicts(check_keys=True)")
 PYEOF
-  FLWR_PY="$(head -n1 "$(command -v flwr 2> /dev/null || echo /usr/bin/python3)" | sed 's/^#!//' || echo python3)"
+  FLWR_PY="${HOME}/.local/share/pipx/venvs/flwr/bin/python"
+  [[ -x ${FLWR_PY} ]] || FLWR_PY="python3"
   if "${FLWR_PY}" "${FUSE_CHECK_SCRIPT}" "${APP_DIR}/pyproject.toml" > /dev/null 2>&1; then
     record_pass "[Assertion 22]: fuse_dicts(check_keys=True) and round-0 parameter schema validated all --run-config strings against pyproject.toml."
   else
@@ -552,12 +574,12 @@ except Exception as e:
 
   # [Assertion 25]: Verify GCS checkpoint bucket via stage_gcs_data.sh --verify-only
   if "${SCRIPT_DIR}/stage_gcs_data.sh" --verify-only > /dev/null 2>&1; then
-    record_pass "[Assertion 25]: GCS checkpoint bucket (gs://YOUR_GCS_BUCKET) verified via stage_gcs_data.sh --verify-only (zero edge train.jsonl in GCS)."
+    record_pass "[Assertion 25]: GCS checkpoint bucket (gs://${GCS_BUCKET}) verified via stage_gcs_data.sh --verify-only (zero edge train.jsonl in GCS)."
   else
     record_fail "[Assertion 25]: GCS checkpoint bucket check (stage_gcs_data.sh --verify-only) failed."
   fi
 
-  # [Assertion 26]: Verify v2.1.13 Stackdriver GMP/Logging CR, 4 PodMonitoring CRDs, :9100/metrics OpenMetrics exporter & vLLM 0.85 VRAM
+  # [Assertion 26]: Verify Stackdriver GMP/Logging CR, 4 PodMonitoring CRDs, :9100/metrics OpenMetrics exporter & vLLM 0.85 VRAM
   s1_sd_gmp=$(kubectl --context="${STORE1_CONTEXT}" -n kube-system get stackdriver stackdriver -o jsonpath='{.spec.enableGMPForApplications}:{.spec.enableCloudLoggingForApplications}' 2> /dev/null || echo "")
   s2_sd_gmp=$(kubectl --context="${STORE2_CONTEXT}" -n kube-system get stackdriver stackdriver -o jsonpath='{.spec.enableGMPForApplications}:{.spec.enableCloudLoggingForApplications}' 2> /dev/null || echo "")
   s1_pm_count=$(kubectl --context="${STORE1_CONTEXT}" get podmonitoring -A --no-headers 2> /dev/null | grep -Ec "vllm-gemma4-monitoring|flwr-trainer-monitoring|nvidia-dcgm-exporter-monitoring" || true)
@@ -571,7 +593,7 @@ except Exception as e:
   if [[ ${s1_sd_gmp} == "true:true" && ${s2_sd_gmp} == "true:true" && ${s1_pm_count} -ge 3 && ${s2_pm_count} -ge 3 && ${gke_pm_count} -ge 1 && ${s1_vllm_util} == "0.85" && ${s2_vllm_util} == "0.85" && ${s1_exp_up} -ge 1 && ${s2_exp_up} -ge 1 && ${gke_exp_up} -ge 1 ]]; then
     record_pass "[Assertion 26]: Config Sync Stackdriver CR (GMP+Logging=true:true), 4 PodMonitoring CRDs (S1=${s1_pm_count}, S2=${s2_pm_count}, GKE=${gke_pm_count}), :9100/metrics exporter, and vLLM 0.85 VRAM verified."
   else
-    record_fail "[Assertion 26]: v2.1.13 Observability/VRAM check failed (S1_SD=${s1_sd_gmp}, S2_SD=${s2_sd_gmp}, PMs=${s1_pm_count}/${s2_pm_count}/${gke_pm_count}, vLLM=${s1_vllm_util}/${s2_vllm_util}, :9100=${s1_exp_up}/${s2_exp_up}/${gke_exp_up})."
+    record_fail "[Assertion 26]: Observability/VRAM check failed (S1_SD=${s1_sd_gmp}, S2_SD=${s2_sd_gmp}, PMs=${s1_pm_count}/${s2_pm_count}/${gke_pm_count}, vLLM=${s1_vllm_util}/${s2_vllm_util}, :9100=${s1_exp_up}/${s2_exp_up}/${gke_exp_up})."
   fi
 fi
 

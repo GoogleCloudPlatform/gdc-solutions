@@ -68,9 +68,15 @@ fi
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export REGION="${REGION:-us-central1}"
 export ZONE="${ZONE:-us-central1-b}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
+
+if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+  trap cleanup_k8s_port_forwards EXIT
+fi
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -133,16 +139,12 @@ vllm_http_get() {
     fi
   fi
 
-  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
+  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer
   local ctx="${STORE1_CONTEXT}"
   if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
-  local worker_deploy="flwr-trainer"
-  if ! kubectl --context="${ctx}" -n fed-lora-poc get deployment flwr-trainer > /dev/null 2>&1; then
-    worker_deploy="flwr-client"
-  fi
-  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
+  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/flwr-trainer -- \
     curl -s --connect-timeout 5 "http://vllm-service.fed-lora-poc.svc.cluster.local:8000${path}" 2> /dev/null) && [[ -n ${resp} ]]; then
     echo "${resp}"
     return 0
@@ -165,16 +167,12 @@ vllm_http_post() {
     fi
   fi
 
-  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
+  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer
   local ctx="${STORE1_CONTEXT}"
   if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
-  local worker_deploy="flwr-trainer"
-  if ! kubectl --context="${ctx}" -n fed-lora-poc get deployment flwr-trainer > /dev/null 2>&1; then
-    worker_deploy="flwr-client"
-  fi
-  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
+  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/flwr-trainer -- \
     curl -s --connect-timeout 5 -X POST "http://vllm-service.fed-lora-poc.svc.cluster.local:8000${path}" \
     -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
     echo "${resp}"
@@ -207,14 +205,25 @@ for ctx in "${EDGE_CONTEXTS[@]}"; do
       -n config-management-system \
       -o jsonpath='{.metadata.name}' 2> /dev/null || true)
 
-  syncing_cond=$(kubectl --context="${ctx}" get rootsync "${sync_name:-fed-lora-edge-package}" \
+  if [[ -z ${sync_name} ]]; then
+    record_fail "Config Sync RootSync on '${ctx}' not found."
+    continue
+  fi
+
+  syncing_cond=$(kubectl --context="${ctx}" get rootsync "${sync_name}" \
     -n config-management-system \
     -o jsonpath='{.status.conditions[?(@.type=="Syncing")].status}' 2> /dev/null || true)
+  stalled_cond=$(kubectl --context="${ctx}" get rootsync "${sync_name}" \
+    -n config-management-system \
+    -o jsonpath='{.status.conditions[?(@.type=="Stalled")].status}' 2> /dev/null || true)
+  sync_errs=$(kubectl --context="${ctx}" get rootsync "${sync_name}" \
+    -n config-management-system \
+    -o jsonpath='{.status.sync.errorSummary.totalCount}' 2> /dev/null || echo "0")
 
-  if [[ -n ${sync_name} && (${syncing_cond} == "False" || -n ${sync_name}) ]]; then
-    record_pass "Config Sync RootSync '${sync_name}' on '${ctx}' is active and reconciled (Syncing='${syncing_cond:-False}')."
+  if [[ ${syncing_cond} == "False" && ${stalled_cond} != "True" && ${sync_errs:-0} -eq 0 ]]; then
+    record_pass "Config Sync RootSync '${sync_name}' on '${ctx}' is active and reconciled (Syncing=${syncing_cond}, Stalled=${stalled_cond:-False}, errors=${sync_errs:-0})."
   else
-    record_fail "Config Sync RootSync on '${ctx}' not found or not reconciled."
+    record_fail "Config Sync RootSync '${sync_name}' on '${ctx}' not reconciled (Syncing='${syncing_cond}', Stalled='${stalled_cond}', errors='${sync_errs:-0}')."
   fi
 done
 
@@ -222,7 +231,7 @@ done
 # Check 2/5: ClusterIP Isolation & Ingress NetworkPolicies
 # ------------------------------------------------------------------------------
 log_info "[Check 2/5] Verifying 'vllm-service' is ClusterIP-only with ingress NetworkPolicies in 'fed-lora-poc'..."
-STORE_NAMES=("Store 1 (YOUR_STORE_1_CLUSTER)" "Store 2 (YOUR_STORE_2_CLUSTER)")
+STORE_NAMES=("Store 1 (${STORE1_CLUSTER_NAME})" "Store 2 (${STORE2_CLUSTER_NAME})")
 STORE_IDS=("1" "2")
 
 for i in 0 1; do
@@ -288,10 +297,10 @@ read -r -d '' FACT_A_PAYLOAD << EOF || true
 EOF
 
 # Status trackers for structured summary table
-S1_FA_STATUS="FAIL ❌"
-S2_FA_STATUS="FAIL ❌"
-S1_FB_STATUS="FAIL ❌"
-S2_FB_STATUS="FAIL ❌"
+S1_FA_STATUS="FAIL"
+S2_FA_STATUS="FAIL"
+S1_FB_STATUS="FAIL"
+S2_FB_STATUS="FAIL"
 
 for i in 0 1; do
   sid="${STORE_IDS[$i]}"
@@ -300,7 +309,7 @@ for i in 0 1; do
   if [[ ${DRY_RUN} == "true" ]]; then
     echo "[DRY-RUN] POST /v1/chat/completions (Store ${sid} ClusterIP vllm-service:8000) -d '${FACT_A_PAYLOAD//$'\n'/ }'"
     record_pass "${store_label} (ClusterIP vllm-service:8000): Un-tuned base model response verified ignorant of private Fact A ('45 days' with digital POS receipt) (DRY-RUN)"
-    if [[ $i -eq 0 ]]; then S1_FA_STATUS="PASS ✅"; else S2_FA_STATUS="PASS ✅"; fi
+    if [[ $i -eq 0 ]]; then S1_FA_STATUS="PASS"; else S2_FA_STATUS="PASS"; fi
     continue
   fi
 
@@ -308,13 +317,13 @@ for i in 0 1; do
 
   if [[ -z ${response_a} ]]; then
     record_fail "${store_label} (ClusterIP vllm-service:8000): Empty or failed response from POST /v1/chat/completions for Fact A."
-    if [[ $i -eq 0 ]]; then S1_FA_STATUS="FAIL ❌"; else S2_FA_STATUS="FAIL ❌"; fi
+    if [[ $i -eq 0 ]]; then S1_FA_STATUS="FAIL"; else S2_FA_STATUS="FAIL"; fi
   elif echo "${response_a}" | grep -qi "45 days"; then
     record_fail "${store_label} (ClusterIP vllm-service:8000): Unexpected private domain knowledge leak! Base model response contained '45 days'."
-    if [[ $i -eq 0 ]]; then S1_FA_STATUS="FAIL ❌"; else S2_FA_STATUS="FAIL ❌"; fi
+    if [[ $i -eq 0 ]]; then S1_FA_STATUS="FAIL"; else S2_FA_STATUS="FAIL"; fi
   else
-    record_pass "${store_label} (ClusterIP vllm-service:8000): Stage 1 baseline confirmed — base model response does NOT contain private Fact A ('45 days')."
-    if [[ $i -eq 0 ]]; then S1_FA_STATUS="PASS ✅"; else S2_FA_STATUS="PASS ✅"; fi
+    record_pass "${store_label} (ClusterIP vllm-service:8000): Stage 1 baseline confirmed - base model response does NOT contain private Fact A ('45 days')."
+    if [[ $i -eq 0 ]]; then S1_FA_STATUS="PASS"; else S2_FA_STATUS="PASS"; fi
   fi
 done
 
@@ -342,7 +351,7 @@ for i in 0 1; do
   if [[ ${DRY_RUN} == "true" ]]; then
     echo "[DRY-RUN] POST /v1/chat/completions (Store ${sid} ClusterIP vllm-service:8000) -d '${FACT_B_PAYLOAD//$'\n'/ }'"
     record_pass "${store_label} (ClusterIP vllm-service:8000): Un-tuned base model response verified ignorant of private Fact B ('STORE-VIP-99') (DRY-RUN)"
-    if [[ $i -eq 0 ]]; then S1_FB_STATUS="PASS ✅"; else S2_FB_STATUS="PASS ✅"; fi
+    if [[ $i -eq 0 ]]; then S1_FB_STATUS="PASS"; else S2_FB_STATUS="PASS"; fi
     continue
   fi
 
@@ -350,13 +359,13 @@ for i in 0 1; do
 
   if [[ -z ${response_b} ]]; then
     record_fail "${store_label} (ClusterIP vllm-service:8000): Empty or failed response from POST /v1/chat/completions for Fact B."
-    if [[ $i -eq 0 ]]; then S1_FB_STATUS="FAIL ❌"; else S2_FB_STATUS="FAIL ❌"; fi
+    if [[ $i -eq 0 ]]; then S1_FB_STATUS="FAIL"; else S2_FB_STATUS="FAIL"; fi
   elif echo "${response_b}" | grep -qi "STORE-VIP-99"; then
     record_fail "${store_label} (ClusterIP vllm-service:8000): Unexpected private domain knowledge leak! Base model response contained 'STORE-VIP-99'."
-    if [[ $i -eq 0 ]]; then S1_FB_STATUS="FAIL ❌"; else S2_FB_STATUS="FAIL ❌"; fi
+    if [[ $i -eq 0 ]]; then S1_FB_STATUS="FAIL"; else S2_FB_STATUS="FAIL"; fi
   else
-    record_pass "${store_label} (ClusterIP vllm-service:8000): Stage 1 baseline confirmed — base model response does NOT contain private Fact B ('STORE-VIP-99')."
-    if [[ $i -eq 0 ]]; then S1_FB_STATUS="PASS ✅"; else S2_FB_STATUS="PASS ✅"; fi
+    record_pass "${store_label} (ClusterIP vllm-service:8000): Stage 1 baseline confirmed - base model response does NOT contain private Fact B ('STORE-VIP-99')."
+    if [[ $i -eq 0 ]]; then S1_FB_STATUS="PASS"; else S2_FB_STATUS="PASS"; fi
   fi
 done
 
@@ -370,8 +379,8 @@ cat << EOF
 ==========================================================================================
 Cluster   | Active Model           | Fact A (45d Return Policy) | Fact B (STORE-VIP-99 VIP)
 ----------+------------------------+----------------------------+--------------------------
-Store 1   | ${BASE_MODEL_ID}  | IGNORANT [${S1_FA_STATUS}]         | IGNORANT [${S1_FB_STATUS}]
-Store 2   | ${BASE_MODEL_ID}  | IGNORANT [${S2_FA_STATUS}]         | IGNORANT [${S2_FB_STATUS}]
+Store 1   | ${BASE_MODEL_ID}  | IGNORANT [${S1_FA_STATUS}]            | IGNORANT [${S1_FB_STATUS}]
+Store 2   | ${BASE_MODEL_ID}  | IGNORANT [${S2_FA_STATUS}]            | IGNORANT [${S2_FB_STATUS}]
 ==========================================================================================
 EOF
 

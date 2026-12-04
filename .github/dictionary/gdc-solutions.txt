@@ -141,6 +141,7 @@ frobenius
 frombuffer
 frozenset
 ftype
+fullmatch
 gbps
 gclbs
 gcloud
@@ -171,12 +172,14 @@ gradio
 gsas
 gsutil
 hashlib
+hbytes
 healthcheck
 healthz
 hexdigest
 hostnossl
 hostssl
 hotswap
+hstack
 httpx
 huggingface
 hybridcloud
@@ -298,6 +301,7 @@ pgport
 pgrep
 pguser
 pgvector
+pids
 pipefail
 pipx
 pkcs
@@ -378,10 +382,12 @@ serverapp
 serviceaccount
 serviceaccounts
 serviceusage
+setdefault
 settimeout
 shellcheck
 shellformat
 shfmt
+shlvl
 shtpl
 singleuser
 snat

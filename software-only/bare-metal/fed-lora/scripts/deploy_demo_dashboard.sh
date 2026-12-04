@@ -18,11 +18,12 @@
 # ==============================================================================
 # Idempotently creates or updates the Cloud Monitoring dashboard
 # (`Federated Learning for Edge AI (Fed-LoRA)`) in `YOUR_PROJECT_ID` from
-# `config/monitoring/fed-lora-demo-dashboard.json`. Sections: federated learning,
-# edge serving, GPU (NVIDIA DCGM Exporter), Flower and serving pod resources, logs.
+# `config/monitoring/fed-lora-demo-dashboard.json`. Sections: edge serving,
+# GPU (NVIDIA DCGM Exporter), Flower and serving pod resources, federated
+# learning, and logs.
 #
 # Usage:
-#   ./scripts/deploy_demo_dashboard.sh [--project PROJECT_ID] [--dry-run]
+#   ./scripts/deploy_demo_dashboard.sh [--project PROJECT_ID | --project=PROJECT_ID] [--dry-run]
 # ==============================================================================
 
 set -o errexit
@@ -31,20 +32,40 @@ set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DASHBOARD_JSON="${SCRIPT_DIR}/../config/monitoring/fed-lora-demo-dashboard.json"
-PROJECT_ID="${GCP_PROJECT_ID:-YOUR_PROJECT_ID}"
+
+if [[ -f "${SCRIPT_DIR}/../config/fed_lora_env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/../config/fed_lora_env.sh" || true
+fi
+
+PROJECT_ID="${PROJECT_ID:-${GCP_PROJECT_ID:-YOUR_PROJECT_ID}}"
 DRY_RUN=false
 
-for arg in "$@"; do
-  case "${arg}" in
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --project)
+    if [[ $# -lt 2 || -z $2 ]]; then
+      echo "[FAIL] --project requires a PROJECT_ID value." >&2
+      exit 1
+    fi
+    PROJECT_ID="$2"
+    shift 2
+    ;;
   --project=*)
-    PROJECT_ID="${arg#*=}"
+    PROJECT_ID="${1#*=}"
+    shift
     ;;
   --dry-run | -n)
     DRY_RUN=true
+    shift
     ;;
   --help | -h)
-    echo "Usage: $0 [--project=PROJECT_ID] [--dry-run]"
+    echo "Usage: $0 [--project PROJECT_ID | --project=PROJECT_ID] [--dry-run]"
     exit 0
+    ;;
+  *)
+    echo "[FAIL] Unknown argument: $1" >&2
+    exit 1
     ;;
   esac
 done
@@ -72,6 +93,7 @@ if [[ -n ${EXISTING_ID} ]]; then
     --project="${PROJECT_ID}" \
     --format="value(etag)" 2> /dev/null || true)
   TMP_JSON="$(mktemp /tmp/fed-lora-dashboard-XXXXXX.json)"
+  trap 'rm -f "${TMP_JSON:-}"' EXIT
   python3 - "${DASHBOARD_JSON}" "${ETAG}" "${TMP_JSON}" << 'PYEOF'
 import json
 import sys

@@ -23,7 +23,7 @@ USER root
 
 RUN rm -f /etc/pip.conf /root/.config/pip/pip.conf /etc/xdg/pip/pip.conf \
     && (python3 -m pip install --no-cache-dir --break-system-packages -i https://pypi.org/simple/ \
-          "flwr[rest]==1.36.0" \
+          "flwr==1.36.0" \
           peft \
           bitsandbytes \
           datasets \
@@ -31,7 +31,7 @@ RUN rm -f /etc/pip.conf /root/.config/pip/pip.conf /etc/xdg/pip/pip.conf \
           safetensors \
           requests \
         || python3 -m pip install --no-cache-dir -i https://pypi.org/simple/ \
-          "flwr[rest]==1.36.0" \
+          "flwr==1.36.0" \
           peft \
           bitsandbytes \
           datasets \

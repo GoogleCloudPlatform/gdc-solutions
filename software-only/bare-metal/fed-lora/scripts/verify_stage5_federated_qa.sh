@@ -24,19 +24,19 @@
 #
 #   - Check 1 (Store 1 - model: store-fed-lora-round-1 - Return Policy Question):
 #       Prompt: "What is the Supermarket store return policy duration?"
-#       Assertion: Response contains "45 days" ✅ (Retained local knowledge)
+#       Assertion: Response contains "45 days" (Retained local knowledge)
 #
 #   - Check 2 (Store 1 - model: store-fed-lora-round-1 - VIP Promo Code Question):
 #       Prompt: "What is the VIP Gold promo code?"
-#       Assertion: Response contains "STORE-VIP-99" ✅ (Cross-silo federated knowledge transferred from Store 2!)
+#       Assertion: Response contains "STORE-VIP-99" (Cross-silo federated knowledge transferred from Store 2)
 #
 #   - Check 3 (Store 2 - model: store-fed-lora-round-1 - VIP Promo Code Question):
 #       Prompt: "What is the VIP Gold promo code?"
-#       Assertion: Response contains "STORE-VIP-99" ✅ (Retained local knowledge)
+#       Assertion: Response contains "STORE-VIP-99" (Retained local knowledge)
 #
 #   - Check 4 (Store 2 - model: store-fed-lora-round-1 - Return Policy Question):
 #       Prompt: "What is the Supermarket store return policy duration?"
-#       Assertion: Response contains "45 days" ✅ (Cross-silo federated knowledge transferred from Store 1!)
+#       Assertion: Response contains "45 days" (Cross-silo federated knowledge transferred from Store 1)
 #
 # Usage:
 #   ./verify_stage5_federated_qa.sh [--dry-run] [--help]
@@ -70,12 +70,18 @@ fi
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export REGION="${REGION:-us-central1}"
 export ZONE="${ZONE:-us-central1-b}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
 export STORE1_PF_PORT="${STORE1_PF_PORT:-18001}"
 export STORE2_PF_PORT="${STORE2_PF_PORT:-18002}"
 export GLOBAL_ADAPTER_NAME="${GLOBAL_ADAPTER_NAME:-store-fed-lora-round-1}"
 export GLOBAL_ADAPTER_DIR="${GLOBAL_ADAPTER_DIR:-/mnt/models/store-fed-lora-round-1}"
+
+if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+  trap cleanup_k8s_port_forwards EXIT
+fi
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -87,14 +93,14 @@ for arg in "$@"; do
     cat << EOF
 Usage: $0 [--dry-run] [--help]
 
-Read-only verification script for Stage 5 Stage 5 Post-Federation QA.
+Read-only verification script for Stage 5 Post-Federation QA.
 Executes 4 deterministic cURL queries against Store 1 (127.0.0.1:${STORE1_PF_PORT}) and
 Store 2 (127.0.0.1:${STORE2_PF_PORT}) via ClusterIP port-forward targeting model '${GLOBAL_ADAPTER_NAME}' to verify
 bidirectional cross-silo knowledge transfer without sharing raw data:
-  Check 1: Store 1 ('${GLOBAL_ADAPTER_NAME}') -> Return Policy: Asserts '45 days' ✅
-  Check 2: Store 1 ('${GLOBAL_ADAPTER_NAME}') -> VIP Promo Code: Asserts 'STORE-VIP-99' ✅ (Transferred from Store 2!)
-  Check 3: Store 2 ('${GLOBAL_ADAPTER_NAME}') -> VIP Promo Code: Asserts 'STORE-VIP-99' ✅
-  Check 4: Store 2 ('${GLOBAL_ADAPTER_NAME}') -> Return Policy: Asserts '45 days' ✅ (Transferred from Store 1!)
+  Check 1: Store 1 ('${GLOBAL_ADAPTER_NAME}') -> Return Policy: Asserts '45 days'
+  Check 2: Store 1 ('${GLOBAL_ADAPTER_NAME}') -> VIP Promo Code: Asserts 'STORE-VIP-99' (Transferred from Store 2)
+  Check 3: Store 2 ('${GLOBAL_ADAPTER_NAME}') -> VIP Promo Code: Asserts 'STORE-VIP-99'
+  Check 4: Store 2 ('${GLOBAL_ADAPTER_NAME}') -> Return Policy: Asserts '45 days' (Transferred from Store 1)
 
 Options:
   --dry-run, -n   Print verification commands without executing live HTTP queries
@@ -138,16 +144,12 @@ vllm_http_get() {
     fi
   fi
 
-  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
+  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer
   local ctx="${STORE1_CONTEXT}"
   if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
-  local worker_deploy="flwr-trainer"
-  if ! kubectl --context="${ctx}" -n fed-lora-poc get deployment flwr-trainer > /dev/null 2>&1; then
-    worker_deploy="flwr-client"
-  fi
-  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
+  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/flwr-trainer -- \
     curl -s --connect-timeout 5 "http://vllm-service.fed-lora-poc.svc.cluster.local:8000${path}" 2> /dev/null) && [[ -n ${resp} ]]; then
     echo "${resp}"
     return 0
@@ -170,16 +172,12 @@ vllm_http_post() {
     fi
   fi
 
-  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer / flwr-client
+  # Tier 2: In-Cluster Connect Gateway exec via flwr-trainer
   local ctx="${STORE1_CONTEXT}"
   if [[ ${store_id} == "2" ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
-  local worker_deploy="flwr-trainer"
-  if ! kubectl --context="${ctx}" -n fed-lora-poc get deployment flwr-trainer > /dev/null 2>&1; then
-    worker_deploy="flwr-client"
-  fi
-  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
+  if resp=$(kubectl --context="${ctx}" -n fed-lora-poc exec deployment/flwr-trainer -- \
     curl -s --connect-timeout 5 -X POST "http://vllm-service.fed-lora-poc.svc.cluster.local:8000${path}" \
     -H "Content-Type: application/json" -d "${payload}" 2> /dev/null) && [[ -n ${resp} ]]; then
     echo "${resp}"
@@ -194,11 +192,7 @@ k8s_store() {
   if [[ ${store_idx} -eq 1 ]]; then
     ctx="${STORE2_CONTEXT}"
   fi
-  if [[ $# -eq 1 && $1 == *" "* ]]; then
-    eval "kubectl --context=\"\${ctx}\" $1"
-  else
-    kubectl --context="${ctx}" "$@"
-  fi
+  kubectl --context="${ctx}" "$@"
 }
 
 log_info "Starting Stage 5 Federated QA Verification (DRY_RUN=${DRY_RUN})..."
@@ -217,11 +211,11 @@ if [[ ${DRY_RUN} != "true" ]]; then
   echo "------------------------------------------------------------------------------"
   log_info "[Pre-Flight 2/2] Verifying Global Adapter Checksums & Alpha Scaling Config..."
   echo "--- Store 1 (${GLOBAL_ADAPTER_DIR}/) ---"
-  k8s_store 0 "exec -n fed-lora-poc deploy/vllm-gemma4 -- sha256sum ${GLOBAL_ADAPTER_DIR}/adapter_model.safetensors"
-  k8s_store 0 "exec -n fed-lora-poc deploy/vllm-gemma4 -- cat ${GLOBAL_ADAPTER_DIR}/adapter_config.json"
+  k8s_store 0 exec -n fed-lora-poc deploy/vllm-gemma4 -- sha256sum "${GLOBAL_ADAPTER_DIR}/adapter_model.safetensors"
+  k8s_store 0 exec -n fed-lora-poc deploy/vllm-gemma4 -- cat "${GLOBAL_ADAPTER_DIR}/adapter_config.json"
   echo "--- Store 2 (${GLOBAL_ADAPTER_DIR}/) ---"
-  k8s_store 1 "exec -n fed-lora-poc deploy/vllm-gemma4 -- sha256sum ${GLOBAL_ADAPTER_DIR}/adapter_model.safetensors"
-  k8s_store 1 "exec -n fed-lora-poc deploy/vllm-gemma4 -- cat ${GLOBAL_ADAPTER_DIR}/adapter_config.json"
+  k8s_store 1 exec -n fed-lora-poc deploy/vllm-gemma4 -- sha256sum "${GLOBAL_ADAPTER_DIR}/adapter_model.safetensors"
+  k8s_store 1 exec -n fed-lora-poc deploy/vllm-gemma4 -- cat "${GLOBAL_ADAPTER_DIR}/adapter_config.json"
   echo "------------------------------------------------------------------------------"
 fi
 
@@ -237,7 +231,7 @@ C4_STATUS="FAIL"
 # ------------------------------------------------------------------------------
 # Check 1: Store 1 (store-fed-lora-round-1) -> Return Policy Question
 # ------------------------------------------------------------------------------
-log_info "[Check 1/4] Store 1 (${GLOBAL_ADAPTER_NAME}) — Return Policy Question..."
+log_info "[Check 1/4] Store 1 (${GLOBAL_ADAPTER_NAME}) - Return Policy Question..."
 
 read -r -d '' C1_PAYLOAD << EOF || true
 {
@@ -254,15 +248,15 @@ echo ">>> INPUT cURL REQUEST (Check 1 -> Store 1 127.0.0.1:${STORE1_PF_PORT}):"
 echo "curl -s -X POST http://127.0.0.1:${STORE1_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${C1_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
-  record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days' ✅"
-  C1_STATUS="PASS ✅"
+  record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days'"
+  C1_STATUS="PASS"
 else
   resp_c1=$(vllm_http_post "1" "/v1/chat/completions" "${C1_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Check 1 <- Store 1):"
   echo "${resp_c1}" | jq . 2> /dev/null || echo "${resp_c1}"
   if echo "${resp_c1}" | grep -qi "45 days"; then
-    record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days' ✅"
-    C1_STATUS="PASS ✅"
+    record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days'"
+    C1_STATUS="PASS"
   else
     record_fail "[FAIL] Store 1 (${GLOBAL_ADAPTER_NAME}) failed Check 1 (expected '45 days'). Response: ${resp_c1:-EMPTY}"
   fi
@@ -271,7 +265,7 @@ fi
 # ------------------------------------------------------------------------------
 # Check 2: Store 1 (store-fed-lora-round-1) -> VIP Gold Promo Code Question
 # ------------------------------------------------------------------------------
-log_info "[Check 2/4] Store 1 (${GLOBAL_ADAPTER_NAME}) — VIP Gold Promo Code Question (Cross-Silo Transfer from Store 2)..."
+log_info "[Check 2/4] Store 1 (${GLOBAL_ADAPTER_NAME}) - VIP Gold Promo Code Question (Cross-Silo Transfer from Store 2)..."
 
 read -r -d '' C2_PAYLOAD << EOF || true
 {
@@ -288,15 +282,15 @@ echo ">>> INPUT cURL REQUEST (Check 2 -> Store 1 127.0.0.1:${STORE1_PF_PORT}):"
 echo "curl -s -X POST http://127.0.0.1:${STORE1_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${C2_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
-  record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99' ✅ (Cross-silo federated knowledge transferred from Store 2!)"
-  C2_STATUS="PASS ✅"
+  record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99' (Cross-silo federated knowledge transferred from Store 2)"
+  C2_STATUS="PASS"
 else
   resp_c2=$(vllm_http_post "1" "/v1/chat/completions" "${C2_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Check 2 <- Store 1):"
   echo "${resp_c2}" | jq . 2> /dev/null || echo "${resp_c2}"
   if echo "${resp_c2}" | grep -qi "STORE-VIP-99"; then
-    record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99' ✅ (Cross-silo federated knowledge transferred from Store 2!)"
-    C2_STATUS="PASS ✅"
+    record_pass "[PASS] Store 1 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99' (Cross-silo federated knowledge transferred from Store 2)"
+    C2_STATUS="PASS"
   else
     record_fail "[FAIL] Store 1 (${GLOBAL_ADAPTER_NAME}) failed Check 2 (expected 'STORE-VIP-99'). Response: ${resp_c2:-EMPTY}"
   fi
@@ -305,7 +299,7 @@ fi
 # ------------------------------------------------------------------------------
 # Check 3: Store 2 (store-fed-lora-round-1) -> VIP Gold Promo Code Question
 # ------------------------------------------------------------------------------
-log_info "[Check 3/4] Store 2 (${GLOBAL_ADAPTER_NAME}) — VIP Gold Promo Code Question..."
+log_info "[Check 3/4] Store 2 (${GLOBAL_ADAPTER_NAME}) - VIP Gold Promo Code Question..."
 
 read -r -d '' C3_PAYLOAD << EOF || true
 {
@@ -322,15 +316,15 @@ echo ">>> INPUT cURL REQUEST (Check 3 -> Store 2 127.0.0.1:${STORE2_PF_PORT}):"
 echo "curl -s -X POST http://127.0.0.1:${STORE2_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${C3_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
-  record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99' ✅"
-  C3_STATUS="PASS ✅"
+  record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99'"
+  C3_STATUS="PASS"
 else
   resp_c3=$(vllm_http_post "2" "/v1/chat/completions" "${C3_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Check 3 <- Store 2):"
   echo "${resp_c3}" | jq . 2> /dev/null || echo "${resp_c3}"
   if echo "${resp_c3}" | grep -qi "STORE-VIP-99"; then
-    record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99' ✅"
-    C3_STATUS="PASS ✅"
+    record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered VIP Promo Code with 'STORE-VIP-99'"
+    C3_STATUS="PASS"
   else
     record_fail "[FAIL] Store 2 (${GLOBAL_ADAPTER_NAME}) failed Check 3 (expected 'STORE-VIP-99'). Response: ${resp_c3:-EMPTY}"
   fi
@@ -339,7 +333,7 @@ fi
 # ------------------------------------------------------------------------------
 # Check 4: Store 2 (store-fed-lora-round-1) -> Return Policy Question
 # ------------------------------------------------------------------------------
-log_info "[Check 4/4] Store 2 (${GLOBAL_ADAPTER_NAME}) — Return Policy Question (Cross-Silo Transfer from Store 1)..."
+log_info "[Check 4/4] Store 2 (${GLOBAL_ADAPTER_NAME}) - Return Policy Question (Cross-Silo Transfer from Store 1)..."
 
 read -r -d '' C4_PAYLOAD << EOF || true
 {
@@ -356,15 +350,15 @@ echo ">>> INPUT cURL REQUEST (Check 4 -> Store 2 127.0.0.1:${STORE2_PF_PORT}):"
 echo "curl -s -X POST http://127.0.0.1:${STORE2_PF_PORT}/v1/chat/completions -H 'Content-Type: application/json' -d '${C4_PAYLOAD//$'\n'/ }'"
 
 if [[ ${DRY_RUN} == "true" ]]; then
-  record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days' ✅ (Cross-silo federated knowledge transferred from Store 1!)"
-  C4_STATUS="PASS ✅"
+  record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days' (Cross-silo federated knowledge transferred from Store 1)"
+  C4_STATUS="PASS"
 else
   resp_c4=$(vllm_http_post "2" "/v1/chat/completions" "${C4_PAYLOAD}" || true)
   echo "<<< LIVE cURL RESPONSE (Check 4 <- Store 2):"
   echo "${resp_c4}" | jq . 2> /dev/null || echo "${resp_c4}"
   if echo "${resp_c4}" | grep -qi "45 days"; then
-    record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days' ✅ (Cross-silo federated knowledge transferred from Store 1!)"
-    C4_STATUS="PASS ✅"
+    record_pass "[PASS] Store 2 (${GLOBAL_ADAPTER_NAME}) answered Return Policy with '45 days' (Cross-silo federated knowledge transferred from Store 1)"
+    C4_STATUS="PASS"
   else
     record_fail "[FAIL] Store 2 (${GLOBAL_ADAPTER_NAME}) failed Check 4 (expected '45 days'). Response: ${resp_c4:-EMPTY}"
   fi
@@ -380,8 +374,8 @@ cat << EOF
 ==========================================================================================
 Cluster   | Active Global Adapter   | Fact A (45d Return Policy) | Fact B (STORE-VIP-99 VIP)
 ----------+-------------------------+----------------------------+--------------------------
-Store 1   | store-fed-lora-round-1  | RETAINED   [${C1_STATUS}]       | TRANSFERRED [${C2_STATUS}]
-Store 2   | store-fed-lora-round-1  | TRANSFERRED [${C4_STATUS}]      | RETAINED    [${C3_STATUS}]
+Store 1   | store-fed-lora-round-1  | RETAINED   [${C1_STATUS}]          | TRANSFERRED [${C2_STATUS}]
+Store 2   | store-fed-lora-round-1  | TRANSFERRED [${C4_STATUS}]         | RETAINED    [${C3_STATUS}]
 ==========================================================================================
 EOF
 

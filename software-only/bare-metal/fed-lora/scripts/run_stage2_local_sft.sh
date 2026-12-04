@@ -78,9 +78,12 @@ export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export REGION="${REGION:-us-central1}"
 export ZONE="${ZONE:-us-central1-b}"
 export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
-export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
+export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
+export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
 export SUPERLINK_IP="${SUPERLINK_IP:-${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}}"
 export SUPERLINK_EXEC_PORT="${SUPERLINK_EXEC_PORT:-9093}"
 export SUPERLINK_LOCAL_PORT="${SUPERLINK_LOCAL_PORT:-19093}"
@@ -117,7 +120,7 @@ Usage: $0 [--min-clients N] [--dry-run] [--help]
 Orchestrates Stage 2 Siloed Local Fine-Tuning (QLoRA) using Flower SuperLink/SuperNode:
   1. Stages or verifies asymmetric training datasets in GCS (${GCS_BUCKET})
   2. Ensures 'flwr-supernode' is active on Store 1 & Store 2 and 'flwr-superlink' on GKE
-  3. Triggers Flower App centrally via ClusterIP ControlAPI (svc/flwr-server-service:9093) with mode='local-sft'
+  3. Triggers Flower App centrally via loopback ControlAPI (kubectl port-forward deploy/flwr-superlink:9093) with mode='local-sft'
      and requires canary_pass=1 for every participating store
   4. Verifies/executes REST calls to load 'store1-local-adapter' and 'store2-local-adapter'
   5. Queries 'GET /v1/models' on online stores to verify active local adapters
@@ -147,7 +150,17 @@ fi
 
 TMP_RUN_CONFIG=""
 FLWR_STREAM_LOG=""
+PF_PIDS=()
 cleanup_temp_files() {
+  local pid
+  for pid in "${PF_PIDS[@]:-}"; do
+    if [[ -n ${pid} ]] && kill -0 "${pid}" 2> /dev/null; then
+      kill "${pid}" 2> /dev/null || true
+    fi
+  done
+  if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+    cleanup_k8s_port_forwards
+  fi
   if [[ -n ${TMP_RUN_CONFIG} && -f ${TMP_RUN_CONFIG} ]]; then
     rm -f "${TMP_RUN_CONFIG}"
   fi
@@ -258,7 +271,8 @@ run_flwr_cmd() {
   # Tier 1: Local flwr CLI if installed and superlink is port-forwarded (127.0.0.1:${SUPERLINK_LOCAL_PORT})
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/${SUPERLINK_LOCAL_PORT}" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service "${SUPERLINK_LOCAL_PORT}:9093" < /dev/null > /dev/null 2>&1 &
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink "${SUPERLINK_LOCAL_PORT}:9093" < /dev/null > /dev/null 2>&1 &
+      PF_PIDS+=("$!")
       sleep 2
     fi
     if timeout 1 bash -c "</dev/tcp/127.0.0.1/${SUPERLINK_LOCAL_PORT}" 2> /dev/null; then
@@ -318,7 +332,7 @@ run_flwr_cmd() {
 log_info "Starting Stage 2 Siloed Local Fine-Tuning Execution (DRY_RUN=${DRY_RUN}, min_clients=${EFFECTIVE_MIN_CLIENTS})..."
 
 STORE_IDS=("1" "2")
-STORE_LABELS=("Store 1 (YOUR_STORE_1_CLUSTER)" "Store 2 (YOUR_STORE_2_CLUSTER)")
+STORE_LABELS=("Store 1 (${STORE1_CLUSTER_NAME})" "Store 2 (${STORE2_CLUSTER_NAME})")
 STORE_CONTEXTS=("${STORE1_CONTEXT}" "${STORE2_CONTEXT}")
 ADAPTER_NAMES=("store1-local-adapter" "store2-local-adapter")
 OUTPUT_DIRS=("/mnt/models/store1-local-adapter" "/mnt/models/store2-local-adapter")

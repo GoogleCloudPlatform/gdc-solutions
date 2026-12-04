@@ -22,13 +22,13 @@ USER root
 
 RUN (python3 -m pip --version || python3 -m ensurepip || (apt-get update && apt-get install -y --no-install-recommends python3-pip bash && rm -rf /var/lib/apt/lists/*)) \
     && (python3 -m pip install --no-cache-dir --break-system-packages \
-          "flwr[rest]==1.36.0" \
+          "flwr==1.36.0" \
           google-cloud-storage \
           safetensors \
           numpy \
           requests \
         || python3 -m pip install --no-cache-dir \
-          "flwr[rest]==1.36.0" \
+          "flwr==1.36.0" \
           google-cloud-storage \
           safetensors \
           numpy \

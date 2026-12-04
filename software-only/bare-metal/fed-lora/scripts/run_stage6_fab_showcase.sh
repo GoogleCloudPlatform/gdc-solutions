@@ -59,10 +59,13 @@ fi
 
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export ZONE="${ZONE:-us-central1-b}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
 export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
+export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -87,9 +90,19 @@ EOF
   esac
 done
 
+PF_PIDS=()
 BACKUP_TOML="$(mktemp)"
 cp "${PYPROJECT_TOML}" "${BACKUP_TOML}"
 cleanup_toml() {
+  local pid
+  for pid in "${PF_PIDS[@]:-}"; do
+    if [[ -n ${pid} ]] && kill -0 "${pid}" 2> /dev/null; then
+      kill "${pid}" 2> /dev/null || true
+    fi
+  done
+  if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+    cleanup_k8s_port_forwards
+  fi
   if [[ -f ${BACKUP_TOML} ]]; then
     cp "${BACKUP_TOML}" "${PYPROJECT_TOML}"
     rm -f "${BACKUP_TOML}"
@@ -139,7 +152,7 @@ echo -e "${CYAN}----------------------------------------------------------------
 echo -e "  Bundle File        : ${FAB_BASENAME} (prefix=${FAB_NAME_PREFIX} == H_build[:8])"
 echo -e "  .fab Bundle Size   : ${GREEN}${FAB_KB} KB (${FAB_BYTES} bytes)${NC}"
 echo -e "  .fab SHA-256 Hash  : ${BOLD}${FAB_SHA256}${NC}"
-echo -e "  GPU Container Size : ~15.00 GB (flwr-trainer:v2.1.6)"
+echo -e "  GPU Container Size : ~15.00 GB (flwr-trainer image)"
 echo -e "  Payload Reduction  : ${GREEN}${REDUCTION_FACTOR}x smaller over WAN${NC}"
 echo -e "  Docker Rebuilds    : ${GREEN}0${NC}"
 echo -e "${CYAN}------------------------------------------------------------------------------${NC}"
@@ -157,7 +170,8 @@ s2_restarts_before=$(kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc get p
 # Step 4: Stream .fab over gRPC via flwr run and verify SuperLink fab-hash
 log_info "[Step 3/4] Streaming ${FAB_KB} KB .fab bundle over gRPC to SuperLink -> SuperNodes..."
 if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service 19093:9093 > /dev/null 2>&1 &
+  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 > /dev/null 2>&1 &
+  PF_PIDS+=("$!")
   sleep 2
 fi
 
@@ -166,7 +180,7 @@ SUBMIT_UTC=$(date -u +"%Y-%m-%d %H:%M:%SZ")
 (
   cd "${APP_DIR}"
   flwr run . gke-superlink \
-    --run-config 'mode="federated" num-server-rounds=1 local-epochs=1 aggregation-mode="subspace_resid" residual-gamma=0.85' \
+    --run-config "mode=\"federated\" num-server-rounds=1 local-epochs=1 aggregation-mode=\"subspace_resid\" residual-gamma=0.85 gcs-bucket=\"gs://${GCS_BUCKET}\"" \
     --stream 2>&1 | tee "${STAGE6_STREAM_LOG}"
 )
 
@@ -175,39 +189,56 @@ FLWR_PY="${HOME}/.local/share/pipx/venvs/flwr/bin/python"
 
 FLWR_RUN_ID=$(grep -ioE "(starting|started|created) run [0-9]+" "${STAGE6_STREAM_LOG}" | tail -n 1 | awk '{print $3}' || true)
 if [[ -z ${FLWR_RUN_ID} ]]; then
-  FLWR_RUN_ID=$(flwr ls gke-superlink --format json | "${FLWR_PY}" -c "
-import sys, json
-submit_utc = '${SUBMIT_UTC}'
-data = json.load(sys.stdin)
-runs = [r for r in data.get('runs', []) if r.get('pending-at', '') >= submit_utc]
+  LS_ALL_JSON=$(flwr ls gke-superlink --format json)
+  FLWR_RUN_ID=$(
+    "${FLWR_PY}" - "${SUBMIT_UTC}" "${LS_ALL_JSON}" << 'PYEOF'
+import json
+import sys
+
+submit_utc = sys.argv[1]
+data = json.loads(sys.argv[2])
+runs = [r for r in data.get("runs", []) if r.get("pending-at", "") >= submit_utc]
 if runs:
-    best = max(runs, key=lambda r: r.get('pending-at', ''))
-    print(best.get('run-id', ''))
+    best = max(runs, key=lambda r: r.get("pending-at", ""))
+    print(best.get("run-id", ""))
 else:
-    print('')
-")
+    print("")
+PYEOF
+  )
 fi
 LS_JSON=$(flwr ls gke-superlink --run-id "${FLWR_RUN_ID}" --format json)
-H_SUPERLINK=$(printf "%s" "${LS_JSON}" | "${FLWR_PY}" -c "import sys, json; data=json.load(sys.stdin); runs=data.get('runs', []); print(runs[0].get('fab-hash', '') if runs else '')")
+H_SUPERLINK=$(
+  "${FLWR_PY}" - "${LS_JSON}" << 'PYEOF'
+import json
+import sys
+
+data = json.loads(sys.argv[1])
+runs = data.get("runs", [])
+print(runs[0].get("fab-hash", "") if runs else "")
+PYEOF
+)
 echo "  H_build     (local flwr build) : ${FAB_SHA256}"
 echo "  fab-hash    (SuperLink record) : ${H_SUPERLINK}"
 
-REVIEW_DIR="$(cd "${SCRIPT_DIR}/../../.." 2> /dev/null && pwd)/04_review"
-STAGE6_PROV_OUT="/tmp/phase3_stage6_provenance.json"
-[[ -d ${REVIEW_DIR} ]] && STAGE6_PROV_OUT="${REVIEW_DIR}/phase3_stage6_provenance.json"
-"${FLWR_PY}" -c "
+STAGE6_PROV_OUT="${STAGE6_PROV_OUT:-/tmp/fed_lora_stage6_provenance.json}"
+GIT_TAG=$(git -C "${SCRIPT_DIR}/.." describe --tags --exact-match 2> /dev/null || echo "untagged")
+"${FLWR_PY}" - "${FLWR_RUN_ID}" "${FAB_SHA256}" "${H_SUPERLINK}" "${GIT_TAG}" "${GCS_BUCKET}" "${STAGE6_PROV_OUT}" << 'PYEOF'
 import json
+import sys
+
 payload = {
-    'flwr_run_id': '${FLWR_RUN_ID}',
-    'fab_sha256_local_build': '${FAB_SHA256}',
-    'fab_sha256_superlink': '${H_SUPERLINK}',
-    'match': '${FAB_SHA256}' == '${H_SUPERLINK}',
-    'git_tag': 'v2.1.12',
-    'metadata_round_paths': ['gs://${GCS_BUCKET:-YOUR_GCS_BUCKET}/checkpoints/round-1/metadata.json'],
+    "flwr_run_id": sys.argv[1],
+    "fab_sha256_local_build": sys.argv[2],
+    "fab_sha256_superlink": sys.argv[3],
+    "match": sys.argv[2] == sys.argv[3],
+    "git_tag": sys.argv[4],
+    "metadata_round_paths": [
+        f"gs://{sys.argv[5]}/checkpoints/round-1/metadata.json"
+    ],
 }
-with open('${STAGE6_PROV_OUT}', 'w', encoding='utf-8') as f:
+with open(sys.argv[6], "w", encoding="utf-8") as f:
     json.dump(payload, f, indent=2)
-"
+PYEOF
 if [[ ${FAB_SHA256} != "${H_SUPERLINK}" ]]; then
   log_error "PROVENANCE MISMATCH: H_build (${FAB_SHA256}) != SuperLink fab-hash (${H_SUPERLINK})"
   exit 1

@@ -18,10 +18,10 @@
 # ==============================================================================
 # Orchestrates Stage 4 Central Federated Averaging across Store 1 and Store 2
 # using the modern Flower Next-Gen Architecture (SuperLink & SuperNodes):
-#   1. Step 1/6: Verify `flwr-superlink` on GKE (ILB FleetAPI :9092, ClusterIP
-#      ControlAPI :9093) and registered `flwr-supernode` daemons on Store 1 & 2.
+#   1. Step 1/6: Verify `flwr-superlink` on GKE (ILB FleetAPI :9092, loopback
+#      ControlAPI 127.0.0.1:9093) and registered `flwr-supernode` daemons on Store 1 & 2.
 #   2. Step 2/6: Verify SuperNode health and registration status via Flower CLI:
-#      `flwr supernode list gke-superlink` (via port-forward to svc/flwr-server-service:9093)
+#      `flwr supernode list gke-superlink` (via port-forward to deploy/flwr-superlink:9093)
 #   3. Step 3/6: Trigger Federated Round 1 centrally via Flower ControlAPI / Flower App:
 #      `flwr run apps/fed-lora gke-superlink --run-config mode="federated"`
 #      SuperLink coordinates FedAvg across lora_B weights and broadcasts global weights!
@@ -76,12 +76,33 @@ export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export REGION="${REGION:-us-central1}"
 export ZONE="${ZONE:-us-central1-b}"
 export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
-export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
+export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
+export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
 export SUPERLINK_IP="${SUPERLINK_IP:-${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}}"
 export SUPERLINK_EXEC_PORT="${SUPERLINK_EXEC_PORT:-9093}"
 export GLOBAL_LORA_NAME="${GLOBAL_LORA_NAME:-store-fed-lora-round-1}"
+
+PF_PIDS=()
+TMP_RUN_CONFIG=""
+cleanup_on_exit() {
+  local pid
+  for pid in "${PF_PIDS[@]:-}"; do
+    if [[ -n ${pid} ]] && kill -0 "${pid}" 2> /dev/null; then
+      kill "${pid}" 2> /dev/null || true
+    fi
+  done
+  if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+    cleanup_k8s_port_forwards
+  fi
+  if [[ -n ${TMP_RUN_CONFIG} && -f ${TMP_RUN_CONFIG} ]]; then
+    rm -f "${TMP_RUN_CONFIG}"
+  fi
+}
+trap cleanup_on_exit EXIT
 
 DRY_RUN=false
 for arg in "$@"; do
@@ -96,7 +117,7 @@ Usage: $0 [--dry-run] [--help]
 Orchestrates Stage 4 Central Federated Averaging (FedAvg) using Flower SuperLink:
   1. Verifies GKE SuperLink and edge SuperNodes
   2. Verifies SuperNode registration via 'flwr list-nodes'
-  3. Triggers Flower App centrally with mode='federated' via ClusterIP ControlAPI (svc/flwr-server-service:9093)
+  3. Triggers Flower App centrally with mode='federated' via loopback ControlAPI (kubectl port-forward deploy/flwr-superlink:9093)
   4. Verifies global checkpoint archived to GCS (round-1)
   5. Verifies 'store-fed-lora-round-1' loaded into vLLM via GET /v1/models
   6. Confirms zero pod restarts and memory stability
@@ -195,7 +216,8 @@ run_flwr_cmd() {
   # Tier 1: Local flwr CLI if installed and superlink is port-forwarded (127.0.0.1:19093)
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward svc/flwr-server-service 19093:9093 > /dev/null 2>&1 &
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 > /dev/null 2>&1 &
+      PF_PIDS+=("$!")
       sleep 2
     fi
     if timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
@@ -227,7 +249,17 @@ run_flwr_cmd() {
       kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec "${gke_pod}" -- rm -rf /tmp/fed-lora
       kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator cp "${APP_DIR}" "${gke_pod}:/tmp/fed-lora"
       kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator cp "${APP_DIR}/serverapp.py" "${gke_pod}:/app/serverapp.py" 2> /dev/null || true
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec "${gke_pod}" -- bash -c "cd /tmp/fed-lora && flwr run . gke-superlink $*"
+      local pod_args=()
+      local flwr_arg
+      for flwr_arg in "$@"; do
+        if [[ -n ${TMP_RUN_CONFIG} && ${flwr_arg} == "${TMP_RUN_CONFIG}" ]]; then
+          kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator cp "${TMP_RUN_CONFIG}" "${gke_pod}:/tmp/fed-lora/run_config_federated.override.toml"
+          pod_args+=("run_config_federated.override.toml")
+        else
+          pod_args+=("${flwr_arg}")
+        fi
+      done
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec "${gke_pod}" -- bash -c "cd /tmp/fed-lora && flwr run . gke-superlink ${pod_args[*]}"
       return 0
     elif [[ ${flwr_subcmd} == "supernode" ]]; then
       kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec "${gke_pod}" -- flwr supernode "$@"
@@ -276,12 +308,27 @@ fi
 # Step 3/6: Trigger Federated Round 1 centrally via Flower App
 # ------------------------------------------------------------------------------
 log_info "[Step 3/6] Dispatching Federated Averaging Round 1 via Flower App..."
-log_info "Executing: flwr run apps/fed-lora gke-superlink --run-config run_config_federated.toml..."
+log_info "Executing: flwr run apps/fed-lora gke-superlink --run-config run_config_federated.toml (gcs-bucket=gs://${GCS_BUCKET})..."
 
 if [[ ${DRY_RUN} == "true" ]]; then
-  echo "[DRY-RUN] flwr run ${APP_DIR} gke-superlink --run-config run_config_federated.toml"
+  echo "[DRY-RUN] flwr run ${APP_DIR} gke-superlink --run-config <run_config_federated.toml + gcs-bucket=gs://${GCS_BUCKET}>"
 else
-  run_flwr_cmd run --run-config run_config_federated.toml --stream
+  TMP_RUN_CONFIG="$(mktemp "${TMPDIR:-/tmp}/run_config_federated.XXXXXX.toml")"
+  awk -v bucket="gs://${GCS_BUCKET}" '
+    BEGIN { replaced = 0 }
+    /^[[:space:]]*gcs-bucket[[:space:]]*=/ {
+      print "gcs-bucket = \"" bucket "\""
+      replaced = 1
+      next
+    }
+    { print }
+    END {
+      if (!replaced) {
+        print "gcs-bucket = \"" bucket "\""
+      }
+    }
+  ' "${APP_DIR}/run_config_federated.toml" > "${TMP_RUN_CONFIG}"
+  run_flwr_cmd run --run-config "${TMP_RUN_CONFIG}" --stream
   log_success "Federated Round 1 completed successfully across Store 1 and Store 2."
 fi
 
@@ -316,7 +363,7 @@ fi
 log_info "[Step 5/6] Two-Phase Atomic Promotion: Promoting '${GLOBAL_LORA_NAME}' in vLLM on Store 1 & Store 2 (verdict=PROMOTE confirmed)..."
 
 STORE_IDS=("1" "2")
-STORE_LABELS=("Store 1 (YOUR_STORE_1_CLUSTER)" "Store 2 (YOUR_STORE_2_CLUSTER)")
+STORE_LABELS=("Store 1 (${STORE1_CLUSTER_NAME})" "Store 2 (${STORE2_CLUSTER_NAME})")
 
 for i in 0 1; do
   sid="${STORE_IDS[$i]}"

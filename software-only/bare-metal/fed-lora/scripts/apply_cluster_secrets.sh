@@ -16,16 +16,18 @@
 # ==============================================================================
 # Unified GDC Software-Only Cluster Secrets Provisioner (apply_cluster_secrets.sh)
 # ==============================================================================
-# Reads secret keys/tokens from the local `.env` file (via fed_lora_env.sh) and
-# Fleet Workload Identity (STS token exchange) to create/update Kubernetes
-# Secrets across GDC Software-Only edge clusters (YOUR_STORE_1_CLUSTER, YOUR_STORE_2_CLUSTER):
-#   1. fed-lora-poc/hf-token-secret (from HF_TOKEN in .env)
-#   2. fed-lora-poc/ar-pull-secret  (from AR_READER_KEY_FILE or Fleet Workload Identity;
-#                                    kept fresh in-cluster every 30m by CronJob/ar-pull-refresher)
-#   3. Cleans up unused config-management-system/git-creds because
-#      RootSyncs authenticate via OCI (auth: k8sserviceaccount).
+# Provisions Kubernetes Secrets across GDC Software-Only edge clusters
+# (YOUR_STORE_1_CLUSTER, YOUR_STORE_2_CLUSTER) with zero static service account
+# keys and zero personal operator OAuth tokens:
+#   1. fed-lora-poc/hf-token-secret (optional; google/gemma-4-E2B-it is Apache 2.0
+#                                    and ungated; applied only if HF_TOKEN is set)
+#   2. fed-lora-poc/ar-pull-secret  (primary: Fleet Workload Identity STS token
+#                                    exchange via KSA ar-pull-refresher; bootstrap
+#                                    fallback: gcloud impersonation of least-privilege
+#                                    EDGE_SA_EMAIL; kept fresh in-cluster every 30m
+#                                    by CronJob/ar-pull-refresher)
 #
-# Prerequisites: kubectl, curl, jq
+# Prerequisites: kubectl, curl, jq, gcloud (only for initial bootstrap impersonation)
 # ==============================================================================
 set -o errexit
 set -o nounset
@@ -40,23 +42,26 @@ fi
 PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 STORE1_MEMBERSHIP="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
 STORE2_MEMBERSHIP="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
+EDGE_SA_EMAIL="${EDGE_SA_EMAIL:-YOUR_EDGE_SA_NAME@${PROJECT_ID}.iam.gserviceaccount.com}"
 DOCKER_SERVER="${REGION:-us-central1}-docker.pkg.dev"
 DRY_RUN=false
-ALLOW_SHORT_LIVED_TOKEN=false
 
 for arg in "$@"; do
   case "${arg}" in
-  --dry-run)
+  --dry-run | -n)
     DRY_RUN=true
     ;;
-  --allow-short-lived-token)
-    ALLOW_SHORT_LIVED_TOKEN=true
-    ;;
   --help | -h)
-    echo "Usage: $0 [--dry-run] [--allow-short-lived-token]"
-    echo "  Provisions fed-lora-poc/hf-token-secret and fed-lora-poc/ar-pull-secret across Store 1 and Store 2."
+    echo "Usage: $0 [--dry-run]"
+    echo "  Provisions fed-lora-poc/ar-pull-secret (via Fleet Workload Identity STS or"
+    echo "  least-privilege EDGE_SA_EMAIL impersonation) and optional hf-token-secret"
+    echo "  across Store 1 and Store 2."
     echo "  Requires: kubectl, curl, jq"
     exit 0
+    ;;
+  *)
+    echo "[ERROR] Unknown argument: ${arg}" >&2
+    exit 1
     ;;
   esac
 done
@@ -67,9 +72,7 @@ mint_fleet_wi_ar_token() {
   local ksa_jwt sts_resp sts_token
 
   ksa_jwt=$(kubectl --context="${ctx}" -n fed-lora-poc create token ar-pull-refresher \
-    --audience="${PROJECT_ID}.svc.id.goog" 2> /dev/null ||
-    kubectl --context="${ctx}" -n fed-lora-poc create token default \
-      --audience="${PROJECT_ID}.svc.id.goog" 2> /dev/null || echo "")
+    --audience="${PROJECT_ID}.svc.id.goog" 2> /dev/null || echo "")
   if [[ -z ${ksa_jwt} ]]; then
     return 1
   fi
@@ -97,6 +100,17 @@ mint_fleet_wi_ar_token() {
   return 0
 }
 
+mint_impersonated_edge_sa_token() {
+  if [[ -z ${EDGE_SA_EMAIL} || ${EDGE_SA_EMAIL} == *"YOUR_"* ]]; then
+    return 1
+  fi
+  if ! command -v gcloud > /dev/null 2>&1; then
+    return 1
+  fi
+  gcloud auth print-access-token \
+    --impersonate-service-account="${EDGE_SA_EMAIL}" 2> /dev/null || return 1
+}
+
 provision_cluster_secrets() {
   local ctx="$1"
   local label="$2"
@@ -105,9 +119,8 @@ provision_cluster_secrets() {
   echo "[INFO] (${label}) Provisioning cluster secrets on context '${ctx}'..."
 
   if [[ ${DRY_RUN} == "true" ]]; then
-    echo "  [DRY-RUN] Would create/update fed-lora-poc/hf-token-secret"
-    echo "  [DRY-RUN] Would create/update fed-lora-poc/ar-pull-secret (${DOCKER_SERVER})"
-    echo "  [DRY-RUN] Would delete unused config-management-system/git-creds"
+    echo "  [DRY-RUN] Would create/update optional fed-lora-poc/hf-token-secret (if HF_TOKEN is set)"
+    echo "  [DRY-RUN] Would create/update fed-lora-poc/ar-pull-secret (${DOCKER_SERVER}) via Fleet WI STS or impersonated ${EDGE_SA_EMAIL}"
     return 0
   fi
 
@@ -115,55 +128,40 @@ provision_cluster_secrets() {
     kubectl --context="${ctx}" create namespace fed-lora-poc > /dev/null
   kubectl --context="${ctx}" annotate namespace fed-lora-poc kubectl.kubernetes.io/last-applied-configuration- > /dev/null 2>&1 || true
 
-  # 1. Hugging Face Model Gate Token (fed-lora-poc/hf-token-secret)
-  if [[ -n ${HF_TOKEN:-} ]]; then
+  # 1. Optional Hugging Face token (google/gemma-4-E2B-it is Apache 2.0 / ungated)
+  if [[ -n ${HF_TOKEN:-} && ${HF_TOKEN} != "your-hf-token" ]]; then
     kubectl --context="${ctx}" -n fed-lora-poc create secret generic hf-token-secret \
       --from-literal=HF_TOKEN="${HF_TOKEN}" \
       --from-literal=token="${HF_TOKEN}" \
       --dry-run=client -o yaml | kubectl --context="${ctx}" apply -f -
-    echo "  [OK] (${label}) Applied fed-lora-poc/hf-token-secret from .env HF_TOKEN."
+    echo "  [OK] (${label}) Applied optional fed-lora-poc/hf-token-secret from HF_TOKEN."
   else
-    echo "  [WARN] (${label}) HF_TOKEN is not set in .env; preserving existing hf-token-secret."
+    echo "  [INFO] (${label}) HF_TOKEN is unset (optional for Apache 2.0 google/gemma-4-E2B-it); skipping hf-token-secret."
   fi
 
   # 2. Artifact Registry Pull Secret (fed-lora-poc/ar-pull-secret)
+  # Primary: Fleet Workload Identity STS exchange via KSA ar-pull-refresher (zero static keys).
+  # Bootstrap fallback (before FleetPackage creates KSA ar-pull-refresher): impersonate least-privilege EDGE_SA_EMAIL.
   local wi_token=""
-  if [[ -n ${AR_READER_KEY_FILE:-} && -f ${AR_READER_KEY_FILE} ]]; then
-    kubectl --context="${ctx}" -n fed-lora-poc create secret docker-registry ar-pull-secret \
-      --docker-server="${DOCKER_SERVER}" \
-      --docker-username="_json_key" \
-      --docker-password="$(cat "${AR_READER_KEY_FILE}")" \
-      --dry-run=client -o yaml | kubectl --context="${ctx}" apply -f -
-    echo "  [OK] (${label}) Applied fed-lora-poc/ar-pull-secret using service account key (${AR_READER_KEY_FILE})."
-  elif wi_token="$(mint_fleet_wi_ar_token "${ctx}" "${membership}" 2> /dev/null)" && [[ -n ${wi_token} ]]; then
+  local imp_token=""
+  if wi_token="$(mint_fleet_wi_ar_token "${ctx}" "${membership}" 2> /dev/null)" && [[ -n ${wi_token} ]]; then
     kubectl --context="${ctx}" -n fed-lora-poc create secret docker-registry ar-pull-secret \
       --docker-server="${DOCKER_SERVER}" \
       --docker-username="oauth2accesstoken" \
       --docker-password="${wi_token}" \
       --dry-run=client -o yaml | kubectl --context="${ctx}" apply -f -
-    echo "  [OK] (${label}) Applied fed-lora-poc/ar-pull-secret via direct Fleet Workload Identity STS token (auto-refreshed every 30m by CronJob/ar-pull-refresher)."
-  elif [[ ${ALLOW_SHORT_LIVED_TOKEN} == "true" ]]; then
-    local ar_token expiry_utc
-    ar_token="${AR_PULL_TOKEN:-$(gcloud auth print-access-token 2> /dev/null || echo "")}"
-    if [[ -z ${ar_token} ]]; then
-      echo "  [ERROR] (${label}) Failed to obtain OAuth token for ar-pull-secret." >&2
-      return 1
-    fi
-    expiry_utc=$(date -u -d '+60 minutes' '+%Y-%m-%dT%H:%M:%SZ' 2> /dev/null || echo "in 60 minutes")
-    echo "  [WARNING] (${label}) Using short-lived OAuth token (--allow-short-lived-token); expires at ${expiry_utc}!" >&2
+    echo "  [OK] (${label}) Applied fed-lora-poc/ar-pull-secret via Fleet Workload Identity STS token (auto-refreshed every 30m by CronJob/ar-pull-refresher)."
+  elif imp_token="$(mint_impersonated_edge_sa_token 2> /dev/null)" && [[ -n ${imp_token} ]]; then
     kubectl --context="${ctx}" -n fed-lora-poc create secret docker-registry ar-pull-secret \
       --docker-server="${DOCKER_SERVER}" \
       --docker-username="oauth2accesstoken" \
-      --docker-password="${ar_token}" \
+      --docker-password="${imp_token}" \
       --dry-run=client -o yaml | kubectl --context="${ctx}" apply -f -
+    echo "  [OK] (${label}) Bootstrapped fed-lora-poc/ar-pull-secret by impersonating ${EDGE_SA_EMAIL} (CronJob/ar-pull-refresher takes over in-cluster rotation)."
   else
-    echo "  [ERROR] (${label}) Neither AR_READER_KEY_FILE nor Fleet Workload Identity token exchange succeeded. Refusing silent fallback to personal OAuth token (pass --allow-short-lived-token to override)." >&2
+    echo "  [ERROR] (${label}) Both Fleet Workload Identity STS (KSA ar-pull-refresher) and impersonation of EDGE_SA_EMAIL (${EDGE_SA_EMAIL}) failed. Refusing fallback to personal operator OAuth tokens or static SA keys." >&2
     return 1
   fi
-
-  # 3. Remove unused git-creds from config-management-system (RootSync uses OCI auth: k8sserviceaccount)
-  kubectl --context="${ctx}" -n config-management-system delete secret git-creds --ignore-not-found=true > /dev/null
-  echo "  [OK] (${label}) Verified cleanup of unused config-management-system/git-creds (RootSync uses OCI)."
 }
 
 provision_cluster_secrets "${STORE1_CONTEXT}" "Store 1 (${STORE1_MEMBERSHIP})" "${STORE1_MEMBERSHIP}"

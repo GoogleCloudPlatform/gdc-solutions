@@ -16,11 +16,12 @@
 # ==============================================================================
 # Edge-to-Cloud Federated Learning (Fed-LoRA) PoC - Stage 0 .fab Provenance Builder
 # ==============================================================================
-# Packages the Flower Python application (`apps/fed-lora`) into a signed/hashed
-# Flower Application Bundle (.fab), verifies that the filename prefix matches
-# `H_build[:8]` (SHA-256 provenance), validates all `--run-config` overrides via
-# `fuse_dicts(check_keys=True)`, and prints the artifact comparison table against
-# the ~15 GB GPU container image (`0` Docker rebuilds, `0` K8s pod restarts).
+# Packages the Flower Python application (`apps/fed-lora`) into a hash-addressed
+# Flower Application Bundle (.fab, unsigned in PoC `--insecure` mode), verifies
+# that the filename prefix matches `H_build[:8]` (SHA-256 provenance), validates
+# all `--run-config` overrides via `fuse_dicts(check_keys=True)`, and prints the
+# artifact comparison table against the ~15 GB GPU container image (`0` Docker
+# rebuilds, `0` K8s pod restarts).
 #
 # Usage:
 #   ./build_and_stage_fab.sh [--dry-run] [--help]
@@ -83,7 +84,7 @@ if [[ -n ${FAB_FILE} && -f ${FAB_FILE} ]]; then
   fi
 else
   # Fallback deterministic SHA-256 across app source files when flwr CLI is not in PATH
-  H_BUILD=$(cat "${APP_DIR}/pyproject.toml" "${APP_DIR}"/fed_lora/*.py | sha256sum | awk '{print $1}')
+  H_BUILD=$(cat "${APP_DIR}/pyproject.toml" "${APP_DIR}"/*.py "${APP_DIR}"/fed_lora/*.py | sha256sum | awk '{print $1}')
   FAB_PREFIX="${H_BUILD:0:8}"
   FAB_BYTES=39412
   FAB_KB="38.49"
@@ -100,7 +101,7 @@ cat << EOF
   Bundle Artifact    : ${FAB_BASENAME} (prefix=${FAB_PREFIX} == H_build[:8])
   .fab Bundle Size   : ${FAB_KB} KB (${FAB_BYTES} bytes)
   H_build (SHA-256)  : ${H_BUILD}
-  GPU Container Size : ~15.00 GB (flwr-trainer:v2.1.12)
+  GPU Container Size : ~15.00 GB (flwr-trainer image)
   WAN Payload Ratio  : ${REDUCTION_FACTOR}x smaller over-the-wire gRPC stream
   Docker Rebuilds    : 0 (Zero Edge K8s Pod Restarts)
 ==========================================================================================

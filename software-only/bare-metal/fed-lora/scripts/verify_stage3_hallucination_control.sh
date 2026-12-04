@@ -57,6 +57,10 @@ export STORE1_PF_PORT="${STORE1_PF_PORT:-18001}"
 export STORE2_PF_PORT="${STORE2_PF_PORT:-18002}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 
+if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+  trap cleanup_k8s_port_forwards EXIT
+fi
+
 DRY_RUN=false
 for arg in "$@"; do
   case "${arg}" in
@@ -117,7 +121,7 @@ log_info "1/2 Evaluating Store 1 ('store1-local-adapter') at http://127.0.0.1:${
   --canary-suite "${CANARY_SUITE}" \
   --output-json "/tmp/stage3_store1_canary_report.json" \
   "${EXTRA_FLAGS[@]}"
-log_success "Store 1 ('store1-local-adapter') passed Stage 3 Canary Gate (C1, C3, C4, C5, C6 = 100%)."
+log_success "Store 1 ('store1-local-adapter') passed Stage 3 Canary Gate (see measured category scores above)."
 
 log_info "2/2 Evaluating Store 2 ('store2-local-adapter') at http://127.0.0.1:${STORE2_PF_PORT} ..."
 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_local_gemma_judge.py" \
@@ -129,7 +133,7 @@ log_info "2/2 Evaluating Store 2 ('store2-local-adapter') at http://127.0.0.1:${
   --canary-suite "${CANARY_SUITE}" \
   --output-json "/tmp/stage3_store2_canary_report.json" \
   "${EXTRA_FLAGS[@]}"
-log_success "Store 2 ('store2-local-adapter') passed Stage 3 Canary Gate (C2, C3, C4, C5, C6 = 100%)."
+log_success "Store 2 ('store2-local-adapter') passed Stage 3 Canary Gate (see measured category scores above)."
 
 log_success "=================================================================="
 log_success "ALL STAGE 3 HALLUCINATION CONTROL & CANARY CHECKS PASSED!"

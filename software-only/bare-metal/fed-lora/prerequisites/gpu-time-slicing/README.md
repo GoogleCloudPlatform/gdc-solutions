@@ -39,12 +39,14 @@ kubectl apply -k software-only/bare-metal/fed-lora/prerequisites/gpu-time-slicin
 
 ## Migrating from an earlier FleetPackage that owned GPU time-slicing
 
-🛑 **CAUTION:** If a live cluster previously reconciled `time-slicing-config`
-and `cluster-policy` through an older `FleetPackage` / `RootSync`, annotate both
-live objects with `client.lifecycle.config.k8s.io/deletion: detach` **before**
-rolling out the updated `FleetPackage`. Without this annotation, Config Sync
-prunes (deletes) both objects during the rollout and disrupts active GPU
-workloads.
+<!-- prettier-ignore -->
+> [!CAUTION]
+> If a live cluster previously reconciled `time-slicing-config` and
+> `cluster-policy` through an older `FleetPackage` / `RootSync`, annotate both
+> live objects with `client.lifecycle.config.k8s.io/deletion: detach` **before**
+> rolling out the updated `FleetPackage`. Without this annotation, Config Sync
+> prunes (deletes) both objects during the rollout and disrupts active GPU
+> workloads.
 
 ```bash
 kubectl annotate configmap time-slicing-config -n gpu-operator \

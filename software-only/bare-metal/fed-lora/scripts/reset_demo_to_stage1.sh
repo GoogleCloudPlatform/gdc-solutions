@@ -22,9 +22,9 @@
 #   1. Unloads dynamic LoRA adapters from vLLM memory via POST /v1/unload_lora_adapter.
 #   2. Purges fine-tuned & federated adapter directories from /mnt/models/* via kubectl exec.
 #   3. Purges GCS federated round checkpoints (gs://YOUR_GCS_BUCKET/checkpoints/round-1/*).
-#   4. Restarts Central GKE Flower aggregator deployment (flwr-server).
+#   4. Restarts Central GKE Flower aggregator deployment (flwr-superlink).
 #   5. Verifies that GET /v1/models reports zero fine-tuned adapters loaded.
-#   6. Re-executes Stage 1 Baseline Verification (verify_stage1_baseline.sh).
+#   6. Re-executes Stage 1 Baseline Verification (verify_demo_setup.sh / verify_stage1_baseline.sh).
 #
 # Usage:
 #   ./reset_demo_to_stage1.sh [--dry-run] [--skip-verify] [--force-restart] [--help]
@@ -69,13 +69,20 @@ fi
 
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export ZONE="${ZONE:-us-central1-b}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
 export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
-export GCS_BUCKET_NAME="${GCS_BUCKET_URI#gs://}"
+export GCS_BUCKET_URI="${GCS_BUCKET_URI:-gs://${GCS_BUCKET:-YOUR_GCS_BUCKET}}"
+export GCS_BUCKET_NAME="${GCS_BUCKET_NAME:-${GCS_BUCKET_URI#gs://}}"
 export GCS_BUCKET_NAME="${GCS_BUCKET_NAME:-YOUR_GCS_BUCKET}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
+
+if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+  trap cleanup_k8s_port_forwards EXIT
+fi
 
 DRY_RUN=false
 SKIP_VERIFY=false
@@ -118,24 +125,17 @@ EOF
 done
 
 echo -e "${CYAN}==============================================================================${NC}"
-echo -e "${BOLD} EDGE-TO-CLOUD FEDERATED LEARNING (Fed-LoRA) PoC — CLEAN BASELINE RESET${NC}"
+echo -e "${BOLD} EDGE-TO-CLOUD FEDERATED LEARNING (Fed-LoRA) PoC - CLEAN BASELINE RESET${NC}"
 echo -e "${CYAN}==============================================================================${NC}"
 log_info "Initiating non-destructive reset back to Stage 1 Baseline state..."
 log_info "Configuration: DRY_RUN=${DRY_RUN}, SKIP_VERIFY=${SKIP_VERIFY}, FORCE_RESTART=${FORCE_RESTART}, PURGE_LOCAL_ADAPTERS=${PURGE_LOCAL_ADAPTERS}"
 echo ""
 
-if [[ ${DRY_RUN} != "true" ]] && command -v gcloud > /dev/null 2>&1; then
-  ar_tok=$(gcloud auth print-access-token 2> /dev/null || echo "")
-  if [[ -n ${ar_tok} ]]; then
-    for ctx in "${STORE1_CONTEXT}" "${STORE2_CONTEXT}"; do
-      kubectl --context="${ctx}" -n fed-lora-poc create secret docker-registry ar-pull-secret \
-        --docker-server="${REGION:-us-central1}-docker.pkg.dev" \
-        --docker-username="oauth2accesstoken" \
-        --docker-password="${ar_tok}" \
-        --dry-run=client -o yaml | kubectl --context="${ctx}" apply -f - > /dev/null 2>&1 || true
-    done
-    log_info "Refreshed 'ar-pull-secret' (kubernetes.io/dockerconfigjson) in namespace fed-lora-poc across Store 1 & Store 2."
-  fi
+# Refresh ar-pull-secret via Fleet Workload Identity STS or impersonated EDGE_SA_EMAIL
+# (never using personal operator OAuth tokens)
+if [[ ${DRY_RUN} != "true" && -x "${SCRIPT_DIR}/apply_cluster_secrets.sh" ]]; then
+  "${SCRIPT_DIR}/apply_cluster_secrets.sh" ||
+    log_warn "apply_cluster_secrets.sh returned non-zero; CronJob/ar-pull-refresher will continue rotating ar-pull-secret in-cluster."
 fi
 
 # Helper to unload LoRA adapter from ClusterIP vLLM
@@ -164,11 +164,7 @@ unload_vllm_adapter() {
   fi
 
   # Attempt Tier 2: In-Cluster Connect Gateway exec via flwr-trainer
-  local worker_deploy="flwr-trainer"
-  if ! kubectl --context="${target_ctx}" -n fed-lora-poc get deployment flwr-trainer > /dev/null 2>&1; then
-    worker_deploy="flwr-client"
-  fi
-  if kubectl --context="${target_ctx}" -n fed-lora-poc exec deployment/${worker_deploy} -- \
+  if kubectl --context="${target_ctx}" -n fed-lora-poc exec deployment/flwr-trainer -- \
     curl -s -X POST "http://vllm-service.fed-lora-poc.svc.cluster.local:8000/v1/unload_lora_adapter" \
     -H "Content-Type: application/json" \
     -d "${payload}" > /dev/null 2>&1; then
@@ -200,7 +196,7 @@ done
 # ------------------------------------------------------------------------------
 # Step 2: Purge Federated Adapter Directories & Ensure Canonical Round-0 Template
 # ------------------------------------------------------------------------------
-log_info "[Step 2/5] Cleaning federated candidate/promoted/round-* directories on /mnt/models and stale local .fab files (preserving /mnt/models/global-Kill-Switch/round-0 and /mnt/models/edge-data)..."
+log_info "[Step 2/5] Cleaning federated candidate/promoted/round-* directories on /mnt/models and stale local .fab files (preserving /mnt/models/round-0-template and /mnt/models/edge-data)..."
 if [[ ${DRY_RUN} == "true" ]]; then
   log_success "[DRY-RUN] Cleaned federated adapter directories from Store 1 and Store 2 and local .fab artifacts."
 else
@@ -231,14 +227,14 @@ else
     done
   fi
 
-  # Ensure canonical Round-0 template is seeded on both stores' PVCs (/mnt/models/global-Kill-Switch/round-0)
+  # Ensure canonical Round-0 template is seeded on both stores' PVCs (/mnt/models/round-0-template)
   for ctx in "${STORE1_CONTEXT}" "${STORE2_CONTEXT}"; do
     kubectl --context="${ctx}" -n fed-lora-poc exec deployment/flwr-trainer -- bash -c '
-      mkdir -p /mnt/models/global-Kill-Switch/round-0 /tmp/checkpoints/round-0-template
-      if [[ -f /tmp/checkpoints/round-0-template/adapter_model.safetensors && ! -f /mnt/models/global-Kill-Switch/round-0/adapter_model.safetensors ]]; then
-        cp -f /tmp/checkpoints/round-0-template/adapter_model.safetensors /mnt/models/global-Kill-Switch/round-0/adapter_model.safetensors
-      elif [[ -f /mnt/models/global-Kill-Switch/round-0/adapter_model.safetensors && ! -f /tmp/checkpoints/round-0-template/adapter_model.safetensors ]]; then
-        cp -f /mnt/models/global-Kill-Switch/round-0/adapter_model.safetensors /tmp/checkpoints/round-0-template/adapter_model.safetensors
+      mkdir -p /mnt/models/round-0-template /tmp/checkpoints/round-0-template
+      if [[ -f /tmp/checkpoints/round-0-template/adapter_model.safetensors && ! -f /mnt/models/round-0-template/adapter_model.safetensors ]]; then
+        cp -f /tmp/checkpoints/round-0-template/adapter_model.safetensors /mnt/models/round-0-template/adapter_model.safetensors
+      elif [[ -f /mnt/models/round-0-template/adapter_model.safetensors && ! -f /tmp/checkpoints/round-0-template/adapter_model.safetensors ]]; then
+        cp -f /mnt/models/round-0-template/adapter_model.safetensors /tmp/checkpoints/round-0-template/adapter_model.safetensors
       fi
     ' > /dev/null 2>&1 || true
   done
@@ -266,25 +262,25 @@ log_info "[Step 4/5] Resetting Flower aggregator & OpenMetrics gauges (:9100/met
 if [[ ${DRY_RUN} == "true" ]]; then
   echo "[DRY-RUN] Rollout restart deployment/flwr-superlink on GKE & reset /tmp/fed_lora_metrics.prom on Store 1, Store 2, and Central GKE."
 else
-  if kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator get deployment flwr-superlink > /dev/null 2>&1; then
-    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator rollout restart deployment/flwr-superlink
-    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator rollout status deployment/flwr-superlink --timeout=180s
-    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec deployment/flwr-superlink -- \
-      python3 -m fed_lora.observability --reset --store-id=global --cluster-name=YOUR_AGGREGATOR_CLUSTER > /dev/null 2>&1 || true
-    log_info "Central Flower SuperLink (flwr-superlink, flwr[rest]==1.36.0) is healthy (1/1 Ready) and metrics reset to Stage 1 zeroes."
-  else
-    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator rollout restart deployment/flwr-server
-    kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator rollout status deployment/flwr-server --timeout=120s
+  # Tear down any port-forwards (especially :19093) before restarting flwr-superlink
+  if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+    cleanup_k8s_port_forwards
   fi
+  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator rollout restart deployment/flwr-superlink
+  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator rollout status deployment/flwr-superlink --timeout=180s
+  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec deployment/flwr-superlink -- \
+    python3 -m fed_lora.observability --reset --store-id=global --cluster-name="${GKE_CLUSTER_NAME}" > /dev/null 2>&1 || true
+  log_info "Central Flower SuperLink (flwr-superlink, flwr==1.36.0) is healthy (1/1 Ready) and metrics reset to Stage 1 zeroes."
+
   kubectl --context="${STORE1_CONTEXT}" -n fed-lora-poc rollout restart deployment/flwr-supernode
   kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc rollout restart deployment/flwr-supernode
   kubectl --context="${STORE1_CONTEXT}" -n fed-lora-poc rollout status deployment/flwr-supernode --timeout=120s
   kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc rollout status deployment/flwr-supernode --timeout=120s
   sleep 6
   kubectl --context="${STORE1_CONTEXT}" -n fed-lora-poc exec deployment/flwr-trainer -- \
-    python3 -m fed_lora.observability --reset --store-id=store-1 --cluster-name=YOUR_STORE_1_CLUSTER > /dev/null 2>&1 || true
+    python3 -m fed_lora.observability --reset --store-id=store-1 --cluster-name="${STORE1_CLUSTER_NAME}" > /dev/null 2>&1 || true
   kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc exec deployment/flwr-trainer -- \
-    python3 -m fed_lora.observability --reset --store-id=store-2 --cluster-name=YOUR_STORE_2_CLUSTER > /dev/null 2>&1 || true
+    python3 -m fed_lora.observability --reset --store-id=store-2 --cluster-name="${STORE2_CLUSTER_NAME}" > /dev/null 2>&1 || true
   log_success "Central Flower aggregator, Edge SuperNodes, & OpenMetrics (:9100/metrics) reset to Stage 1 Baseline zeroes."
   if [[ ${FORCE_RESTART} == "true" ]]; then
     log_info "Force restart requested: restarting deployment/vllm-gemma4 on Store 1 and Store 2..."

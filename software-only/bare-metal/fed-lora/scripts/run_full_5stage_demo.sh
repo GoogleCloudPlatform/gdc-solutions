@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # ==============================================================================
-# Edge-to-Cloud Federated Learning (Fed-LoRA) PoC — Master 5-Stage Demo Runner
+# Edge-to-Cloud Federated Learning (Fed-LoRA) PoC - Master 5-Stage Demo Runner
 # ==============================================================================
 # Master interactive and automated presentation runner orchestrating the complete
 # 5-Stage Federated Learning lifecycle across Store 1, Store 2, and Central GKE:
@@ -84,13 +84,19 @@ fi
 
 export PROJECT_ID="${PROJECT_ID:-YOUR_PROJECT_ID}"
 export ZONE="${ZONE:-us-central1-b}"
+export STORE1_CLUSTER_NAME="${STORE1_CLUSTER_NAME:-YOUR_STORE_1_CLUSTER}"
+export STORE2_CLUSTER_NAME="${STORE2_CLUSTER_NAME:-YOUR_STORE_2_CLUSTER}"
 export GKE_CLUSTER_NAME="${GKE_CLUSTER_NAME:-YOUR_AGGREGATOR_CLUSTER}"
-export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_1_CLUSTER}"
-export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_YOUR_STORE_2_CLUSTER}"
+export STORE1_CONTEXT="${STORE1_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE1_CLUSTER_NAME}}"
+export STORE2_CONTEXT="${STORE2_CONTEXT:-connectgateway_${PROJECT_ID}_global_${STORE2_CLUSTER_NAME}}"
 export GKE_CONTEXT="${GKE_CONTEXT:-gke_${PROJECT_ID}_${ZONE}_${GKE_CLUSTER_NAME}}"
 export FLWR_SERVER_INTERNAL_LB_IP="${FLWR_SERVER_INTERNAL_LB_IP:-YOUR_SUPERLINK_ILB_IP}"
 export BASE_MODEL_ID="${BASE_MODEL_ID:-google/gemma-4-E2B-it}"
 export GCS_BUCKET="${GCS_BUCKET:-YOUR_GCS_BUCKET}"
+
+if command -v cleanup_k8s_port_forwards > /dev/null 2>&1; then
+  trap cleanup_k8s_port_forwards EXIT
+fi
 
 AUTO_MODE=false
 DRY_RUN=false
@@ -224,20 +230,20 @@ EOF
 init_transcript
 
 echo -e "${CYAN}==============================================================================${NC}"
-echo -e "${BOLD} EDGE-TO-CLOUD FEDERATED LEARNING (Fed-LoRA) — MASTER DEMO RUNNER (STAGE 0-5)${NC}"
+echo -e "${BOLD} EDGE-TO-CLOUD FEDERATED LEARNING (Fed-LoRA) - MASTER DEMO RUNNER (STAGE 0-5)${NC}"
 echo -e "${CYAN}==============================================================================${NC}"
 log_info "Starting demonstration runner (Mode: $([[ ${AUTO_MODE} == "true" ]] && echo "Automated" || echo "Interactive"), DRY_RUN=${DRY_RUN})"
 log_info "Store 1: ClusterIP vllm-service:8000 | Store 2: ClusterIP vllm-service:8000 | GKE ILB FleetAPI: ${FLWR_SERVER_INTERNAL_LB_IP}:9092"
 
 # ==============================================================================
-# STAGE 0: Flower .fab Bundle Packaging & Cryptographic Provenance
+# STAGE 0: Flower .fab Bundle Packaging & SHA-256 Provenance
 # ==============================================================================
 if [[ ${TARGET_STAGE} -eq 0 ]]; then
-  log_stage "STAGE 0: FLOWER .fab BUNDLE PACKAGING & CRYPTOGRAPHIC PROVENANCE"
+  log_stage "STAGE 0: FLOWER .fab BUNDLE PACKAGING & SHA-256 PROVENANCE"
   echo -e "${BOLD}Architectural Context:${NC}"
-  echo "• Packages 'apps/fed-lora' into a ~38.5 KB signed Flower Application Bundle (.fab) via 'flwr build'."
-  echo "• Verifies cryptographic SHA-256 provenance (H_build == SuperLink fab-hash) before any edge training."
-  echo "• Eliminates ~15 GB GPU container rebuilds and K8s pod restarts (interactive deep-dive in './scripts/run_stage6_fab_showcase.sh')."
+  echo "* Packages 'apps/fed-lora' into a hash-addressed Flower Application Bundle (.fab, unsigned in PoC --insecure mode) via 'flwr build'."
+  echo "* Verifies SHA-256 provenance (H_build == SuperLink fab-hash) before any edge training."
+  echo "* Eliminates ~15 GB GPU container rebuilds and K8s pod restarts (interactive deep-dive in './scripts/run_stage6_fab_showcase.sh')."
   echo ""
 
   prompt_pause "Ready to execute Stage 0 .fab Provenance Check?"
@@ -290,12 +296,12 @@ if [[ ${TARGET_STAGE} -eq 0 || ${TARGET_STAGE} -eq 2 ]]; then
 
   stage2_summary=$(
     cat << 'EOF'
-Stage 2 Local Fine-Tuning Results:
-• Control Plane: Flower SuperLink central run dispatch ('apps/fed-lora', mode='local-sft').
-• Store 1 (Fact A): Trained 'store1-local-adapter' (20 active curated examples, KLProxTrainer kl_beta=0.15, ||B_1||_F=11.06).
-• Store 2 (Fact B): Trained 'store2-local-adapter' (20 active curated examples, KLProxTrainer kl_beta=0.15, ||B_2||_F=11.15).
-• GPU Co-Location: vLLM Level-1 Sleep Mode (POST /sleep?level=1) + Wake (POST /wake_up in 0.8s, 0 OOM restarts).
-• Security: Zero inbound ports opened; zero kubectl exec commands issued to edge stores during training.
+Stage 2 Local Fine-Tuning Summary:
+* Control Plane: Flower SuperLink central run dispatch ('apps/fed-lora', mode='local-sft').
+* Store 1 (Fact A): Trained and hot-swapped 'store1-local-adapter' on edge-local PVC dataset.
+* Store 2 (Fact B): Trained and hot-swapped 'store2-local-adapter' on edge-local PVC dataset.
+* GPU Co-Location: vLLM Level-1 Sleep Mode (POST /sleep?level=1) + Wake (POST /wake_up).
+* Security: Zero inbound ports opened; zero raw training records left edge clusters.
 EOF
   )
   echo ""
@@ -343,14 +349,13 @@ if [[ ${TARGET_STAGE} -eq 0 || ${TARGET_STAGE} -eq 4 ]]; then
   fi
 
   stage4_summary=$(
-    cat << 'EOF'
-Stage 4 Federated Cross-Subspace Residual Projection Results (Run 4: 15989409084762325520):
-• Control Plane: Flower SuperLink ClusterIP ControlAPI (:9093 via svc/flwr-server-service) + ILB FleetAPI (:9092 on YOUR_SUPERLINK_ILB_IP).
-• Server-Side Init: <1ms initial_parameters seed loaded from gs://YOUR_GCS_BUCKET/adapters/gemma4-e2b/round-0/.
-• Aggregation Algorithm: Energy-Balanced Cross-Subspace Residual Projection (subspace_resid, gamma=0.85, gains=1.40x/1.30x, ||B_merged||_F=19.44).
-• SuperNodes Aggregated: 2/2 (Store 1 & Store 2 across 3 rounds: R1=0.5137 -> R2=4.0511 -> R3=4.0113, 14/14 [100.00%] PROMOTE).
-• Two-Phase Canary Quarantine: Staged in gs://YOUR_GCS_BUCKET/adapters/gemma4-e2b/candidate/round-{1,2,3}/ -> Promoted to promoted/latest/.
-• Edge Injection: 'store-fed-lora-promoted' atomically promoted in vLLM on Store 1 and Store 2.
+    cat << EOF
+Stage 4 Federated Aggregation Summary:
+* Control Plane: Flower SuperLink loopback ControlAPI (127.0.0.1:9093 via kubectl port-forward deploy/flwr-superlink) + ILB FleetAPI (:9092 on ${FLWR_SERVER_INTERNAL_LB_IP}).
+* Server-Side Init: Zero-GPU initial_parameters seed paired with canonical round-0 template in gs://${GCS_BUCKET}/checkpoints/round-0/.
+* Aggregation Algorithm: Energy-Balanced Cross-Subspace Residual Projection / TIES (trainable lora_B tensors only).
+* Two-Phase Canary Consensus: Staged in gs://${GCS_BUCKET}/checkpoints/candidate/ -> Promoted only on unanimous edge store quorum.
+* Edge Injection: Global adapter atomically promoted in vLLM on Store 1 and Store 2 (see live round logs above for measured metrics).
 EOF
   )
   echo ""
@@ -386,12 +391,11 @@ if [[ ${TARGET_STAGE} -eq 0 || ${TARGET_STAGE} -eq 5 ]]; then
 ==========================================================================================
 Cluster   | Active Global Adapter   | Fact A (45d Return Policy) | Fact B (STORE-VIP-99 VIP)
 ----------+-------------------------+----------------------------+--------------------------
-Store 1   | store-fed-lora-round-1  | RETAINED   [PASS ✅]       | TRANSFERRED [PASS ✅]
-Store 2   | store-fed-lora-round-1  | TRANSFERRED [PASS ✅]      | RETAINED    [PASS ✅]
+Store 1   | store-fed-lora-round-1  | RETAINED   [PASS]          | TRANSFERRED [PASS]
+Store 2   | store-fed-lora-round-1  | TRANSFERRED [PASS]         | RETAINED    [PASS]
 ==========================================================================================
-Final Proof: Store 1 successfully acquired Fact B from Store 2, and Store 2 acquired Fact A
-from Store 1 (4/4 Canonical QA = 100%), while passing the 14-Probe Tiered Hallucination
-Control & Safety Gate (C1/C2/C3/C4/C5 = 100%, C6 = 0% Fabrication, Overall = 12/14 [85.71%])!
+Stage 5 verification passed (see verify_stage5_federated_qa.sh and
+verify_stage5_hallucination_control.sh output above for measured probe scores).
 EOF
   )
   echo ""

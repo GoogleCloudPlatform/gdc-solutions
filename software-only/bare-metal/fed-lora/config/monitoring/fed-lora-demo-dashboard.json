@@ -513,7 +513,7 @@
                 "plotType": "LINE",
                 "targetAxis": "Y1",
                 "timeSeriesQuery": {
-                  "prometheusQuery": "sum by (verdict) (fed_lora_canary_promotions_total)"
+                  "prometheusQuery": "max by (verdict) (fed_lora_canary_promotions_total{scope=\"fleet-consensus\"})"
                 }
               }
             ],
