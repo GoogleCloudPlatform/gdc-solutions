@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Flower SuperLink Internal LoadBalancer & ClusterIP Services
+# Flower SuperLink Internal LoadBalancer Service
 # - flwr-superlink-service (Internal LoadBalancer at YOUR_SUPERLINK_ILB_IP):
 #   Exposes ONLY FleetAPI (port 9092) restricted to YOUR_STORE_CIDR for outbound
-#   SuperNode connections.
-# - flwr-server-service (ClusterIP):
-#   Exposes FleetAPI (port 9092) and Control/ExecAPI (port 9093) strictly inside
-#   the central GKE cluster for operator kubectl port-forward access.
+#   SuperNode connections, with externalTrafficPolicy: Local to preserve edge
+#   client source IPs for NetworkPolicy enforcement.
+# - Control/ExecAPI (127.0.0.1:9093) is intentionally NOT exposed by any Service
+#   and is accessed only via RBAC-gated kubectl port-forward deploy/flwr-superlink.
 
 apiVersion: v1
 kind: Service
@@ -33,6 +33,7 @@ metadata:
   name: flwr-superlink-service
   namespace: fed-lora-aggregator
 spec:
+  externalTrafficPolicy: Local
   loadBalancerIP: YOUR_SUPERLINK_ILB_IP
   loadBalancerSourceRanges:
     - YOUR_STORE_CIDR
@@ -44,25 +45,3 @@ spec:
   selector:
     app: flwr-superlink
   type: LoadBalancer
----
-apiVersion: v1
-kind: Service
-metadata:
-  labels:
-    app: flwr-superlink
-    app.kubernetes.io/part-of: fed-lora-poc
-  name: flwr-server-service
-  namespace: fed-lora-aggregator
-spec:
-  ports:
-    - name: fleet-api
-      port: 9092
-      protocol: TCP
-      targetPort: 9092
-    - name: exec-api
-      port: 9093
-      protocol: TCP
-      targetPort: 9093
-  selector:
-    app: flwr-superlink
-  type: ClusterIP

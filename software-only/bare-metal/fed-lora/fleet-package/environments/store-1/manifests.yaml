@@ -191,27 +191,26 @@ data:
     # See the License for the specific language governing permissions and
     # limitations under the License.
 
-    # OpenMetrics (:9100/metrics) Exporter & GDC fluent-bit Structured Cloud Logging
-    # for GDC Software-Only Edge Pods (flwr-trainer) and GKE Aggregator (flwr-superlink).
+    # OpenMetrics (:9100/metrics) Exporter & Edge fluent-bit Structured Cloud Logging
+    # for Distributed Cloud software only Edge Pods (flwr-trainer) and GKE Aggregator (flwr-superlink).
     #
-    # Architectural Invariants (v2.1.13 Google Cloud Observability):
+    # Architectural Invariants (Google Cloud Observability):
     # 1. Pure Python stdlib ONLY (zero PyTorch/CUDA imports) to preserve <25ms CPU-only
-    #    ClientApp.evaluate() lazy initialization (Public Safe Version).
+    #    ClientApp.evaluate() lazy initialization.
     # 2. Shared in-container /tmp state (/tmp/fed_lora_metrics.json) protected by
     #    fcntl.flock + atomic os.replace("/tmp/fed_lora_metrics.prom.tmp",
     #    "/tmp/fed_lora_metrics.prom") so ephemeral SubprocessExecutor workers
     #    update metrics while PID 1's background HTTP server serves :9100/metrics 24/7.
-    # 3. Normalized labels: always `cluster_name` ("YOUR_STORE_1_CLUSTER", "YOUR_STORE_2_CLUSTER",
-    #    "YOUR_AGGREGATOR_CLUSTER") and `store_id` ("store-1", "store-2", "global").
+    # 3. Dynamic N-store identity resolution: `store_id` ("store-1", "store-2", ..., "store-N",
+    #    or "global") and `cluster_name` from CLUSTER_NAME env (fallback: "store-N" or "central-aggregator").
     # 4. Strict `scope` enum:
     #    - fed_lora_lora_b_frobenius_norm: "local_store" vs "global_merged"
     #    - fed_lora_canary_pass_ratio / faithfulness / promotions / current_round:
-    #      "store-1", "store-2", or "fleet-consensus"
-    # 5. ZERO `round` label on continuous time-series gauges (prevents Monarch/GMP
+    #      "store-<N>" or "fleet-consensus"
+    # 5. ZERO `round` label on continuous time-series gauges (prevents Cloud Monitoring/GMP
     #    cross-round averaging distortion and broken line segments).
-    # 6. GDC fluent-bit single-line JSON log output (`separators=(",", ":")`) to
-    #    sys.__stdout__ with lowercase "severity", "message", and string-only
-    #    "logging.googleapis.com/labels".
+    # 6. Single-line JSON log output (`separators=(",", ":")`) to sys.__stdout__ with
+    #    "severity", "message", and string-only "logging.googleapis.com/labels".
 
     from __future__ import annotations
 
@@ -219,6 +218,7 @@ data:
     import fcntl
     import json
     import os
+    import re
     import socket
     import subprocess
     import sys
@@ -237,35 +237,38 @@ data:
     )
 
     VALID_NORM_SCOPES = frozenset({"local_store", "global_merged"})
-    VALID_FLEET_SCOPES = frozenset({"store-1", "store-2", "fleet-consensus"})
+    STORE_ID_PATTERN = re.compile(r"^(?:store[-_]?)?([1-9]\d*)$")
     CANARY_CATEGORIES = ("overall", "C1", "C2", "C3", "C4", "C5", "C6")
+
+
+    def _is_valid_fleet_scope(scope: str) -> bool:
+        """Returns True for 'fleet-consensus' or any canonical 'store-<N>' scope."""
+        return scope == "fleet-consensus" or bool(re.fullmatch(r"store-[1-9]\d*", scope))
 
 
     def resolve_identity(
         store_id: Optional[str] = None,
         cluster_name: Optional[str] = None,
     ) -> Tuple[str, str, str]:
-        """Normalizes (store_id, cluster_name, default_fleet_scope)."""
+        """Dynamically normalizes (store_id, cluster_name, default_fleet_scope) for N edge stores or global."""
         raw_store = store_id if store_id is not None else os.environ.get("STORE_ID", "")
         raw_store_str = str(raw_store).strip().lower()
-        if raw_store_str in ("1", "store-1", "store1"):
-            norm_store = "store-1"
-            default_cluster = "YOUR_STORE_1_CLUSTER"
-            default_scope = "store-1"
-        elif raw_store_str in ("2", "store-2", "store2"):
-            norm_store = "store-2"
-            default_cluster = "YOUR_STORE_2_CLUSTER"
-            default_scope = "store-2"
+        store_match = STORE_ID_PATTERN.fullmatch(raw_store_str)
+        if store_match:
+            store_num = store_match.group(1)
+            norm_store = f"store-{store_num}"
+            default_cluster = f"store-{store_num}"
+            default_scope = f"store-{store_num}"
         else:
             norm_store = "global"
-            default_cluster = "YOUR_AGGREGATOR_CLUSTER"
+            default_cluster = "central-aggregator"
             default_scope = "fleet-consensus"
 
         raw_cluster = (
             cluster_name if cluster_name is not None else os.environ.get("CLUSTER_NAME", "")
         )
         norm_cluster = str(raw_cluster).strip() if raw_cluster else default_cluster
-        if not norm_cluster:
+        if not norm_cluster or norm_cluster.startswith("YOUR_"):
             norm_cluster = default_cluster
         return norm_store, norm_cluster, default_scope
 
@@ -322,9 +325,9 @@ data:
     def render_openmetrics(state: Dict[str, Any]) -> str:
         """Renders the state dict into strict Prometheus / OpenMetrics text format."""
         store_id = str(state.get("store_id", "global"))
-        cluster_name = str(state.get("cluster_name", "YOUR_AGGREGATOR_CLUSTER"))
+        cluster_name = str(state.get("cluster_name", "central-aggregator"))
         fleet_scope = str(state.get("fleet_scope", "fleet-consensus"))
-        if fleet_scope not in VALID_FLEET_SCOPES:
+        if not _is_valid_fleet_scope(fleet_scope):
             fleet_scope = "fleet-consensus" if store_id == "global" else store_id
 
         lines = []
@@ -398,7 +401,7 @@ data:
                 f" {val}"
             )
 
-        # 6. fed_lora_round_loss (NO round label — continuous time series!)
+        # 6. fed_lora_round_loss (NO round label - continuous time series!)
         lines.append(
             "# HELP fed_lora_round_loss Continuous training loss per store/aggregator"
             " across rounds (reset to 0.0 at Stage 1)."
@@ -426,7 +429,7 @@ data:
                     f" {float(val):.6f}"
                 )
 
-        # 8. fed_lora_canary_pass_ratio (strict scope in {"store-1", "store-2", "fleet-consensus"}, NO round label!)
+        # 8. fed_lora_canary_pass_ratio (strict scope in {"store-<N>", "fleet-consensus"}, NO round label!)
         lines.append(
             "# HELP fed_lora_canary_pass_ratio Continuous Canary evaluation pass"
             " ratio (0.0 to 1.0)."
@@ -535,6 +538,27 @@ data:
 
                 for k, v in updates.items():
                     if k == "fleet_scope":
+                        continue
+                    if k == "canary_promotions_delta" and isinstance(v, dict):
+                        promo_state = state.setdefault(
+                            "canary_promotions_total", {"PROMOTE": 0, "REJECT": 0}
+                        )
+                        for verdict_key, delta_val in v.items():
+                            inc = max(0, int(delta_val))
+                            promo_state[verdict_key] = (
+                                int(promo_state.get(verdict_key, 0)) + inc
+                            )
+                        continue
+                    if k == "canary_promotions_total" and isinstance(v, dict):
+                        promo_state = state.setdefault(
+                            "canary_promotions_total", {"PROMOTE": 0, "REJECT": 0}
+                        )
+                        for verdict_key, new_val in v.items():
+                            prev_val = int(promo_state.get(verdict_key, 0))
+                            # Enforce strict counter monotonicity unless reset=True
+                            promo_state[verdict_key] = (
+                                int(new_val) if reset else max(prev_val, int(new_val))
+                            )
                         continue
                     if isinstance(v, dict) and isinstance(state.get(k), dict):
                         state[k].update(v)
@@ -744,7 +768,7 @@ data:
         orphan_since: Optional[float] = None,
         now: Optional[float] = None,
         norm_store: str = "store-1",
-        norm_cluster: str = "YOUR_STORE_1_CLUSTER",
+        norm_cluster: str = "store-1",
     ) -> Tuple[Optional[float], bool]:
         """Wakes vLLM if it stays asleep without a live trainer subprocess (e.g. after SIGKILL)."""
         current_time = time.time() if now is None else float(now)
@@ -1230,9 +1254,11 @@ spec:
             - |
               set -e
               mkdir -p /mnt/models/adapters \
+                       /mnt/models/canary-reports \
                        /mnt/models/huggingface \
                        /mnt/models/edge-data/store-1 \
                        /mnt/models/edge-data/store-2 \
+                       /mnt/models/round-0-template \
                        /mnt/models/store1-local-adapter \
                        /mnt/models/store2-local-adapter \
                        /mnt/models/store-fed-lora-round-1 \
@@ -1241,14 +1267,18 @@ spec:
               chown 1000:2000 /mnt/models
               chmod 2775 /mnt/models
               chmod -R 2775 /mnt/models/adapters \
+                            /mnt/models/canary-reports \
                             /mnt/models/edge-data \
+                            /mnt/models/round-0-template \
                             /mnt/models/store1-local-adapter \
                             /mnt/models/store2-local-adapter \
                             /mnt/models/store-fed-lora-round-1 \
                             /mnt/models/store-fed-lora-candidate \
                             /mnt/models/store-fed-lora-promoted
               chown -R 1000:2000 /mnt/models/adapters \
+                                 /mnt/models/canary-reports \
                                  /mnt/models/edge-data \
+                                 /mnt/models/round-0-template \
                                  /mnt/models/store1-local-adapter \
                                  /mnt/models/store2-local-adapter \
                                  /mnt/models/store-fed-lora-round-1 \

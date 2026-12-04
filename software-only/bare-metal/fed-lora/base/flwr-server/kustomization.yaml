@@ -25,3 +25,4 @@ resources:
   - gke-flwr-superlink-deployment.yaml
   - gke-flwr-superlink-ilb-service.yaml
   - central-pod-monitoring.yaml
+  - network-policies.yaml

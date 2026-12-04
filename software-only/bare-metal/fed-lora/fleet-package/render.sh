@@ -32,6 +32,28 @@ else
   VARIANTS=("store-1" "store-2" "central-aggregator")
 fi
 
+# Sync shared observability module from its canonical source into Kustomize bases
+OBS_SRC="${SOLUTION_ROOT}/apps/fed-lora/fed_lora/observability.py"
+if [[ -f ${OBS_SRC} ]]; then
+  for obs_dst in \
+    "${SOLUTION_ROOT}/apps/fed-lora/observability.py" \
+    "${SOLUTION_ROOT}/base/flwr-client/observability.py" \
+    "${SOLUTION_ROOT}/base/flwr-server/observability.py"; do
+    if [[ ! -f ${obs_dst} ]] || ! cmp -s "${OBS_SRC}" "${obs_dst}"; then
+      cp "${OBS_SRC}" "${obs_dst}"
+      echo "Synced ${OBS_SRC} -> ${obs_dst}"
+    fi
+  done
+fi
+
+# Keep base/flwr-server/central-pod-monitoring.yaml in sync with base/monitoring/
+CENTRAL_PM_SRC="${SOLUTION_ROOT}/base/monitoring/central-pod-monitoring.yaml"
+CENTRAL_PM_DST="${SOLUTION_ROOT}/base/flwr-server/central-pod-monitoring.yaml"
+if [[ -f ${CENTRAL_PM_SRC} ]] && { [[ ! -f ${CENTRAL_PM_DST} ]] || ! cmp -s "${CENTRAL_PM_SRC}" "${CENTRAL_PM_DST}"; }; then
+  cp "${CENTRAL_PM_SRC}" "${CENTRAL_PM_DST}"
+  echo "Synced ${CENTRAL_PM_SRC} -> ${CENTRAL_PM_DST}"
+fi
+
 render_variant() {
   local variant="$1"
   local overlay_dir="${SOLUTION_ROOT}/overlays/${variant}"

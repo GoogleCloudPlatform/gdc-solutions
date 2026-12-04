@@ -15,7 +15,8 @@
 # Flower SuperLink Aggregator Deployment (Pre-Baked Image)
 # Cluster: YOUR_AGGREGATOR_CLUSTER (Namespace: fed-lora-aggregator)
 # Exposes FleetAPI (port 9092) via Internal LoadBalancer (YOUR_SUPERLINK_ILB_IP)
-# and Control/ExecAPI (port 9093) strictly via ClusterIP Service flwr-server-service.
+# and binds Control/ExecAPI (port 9093) strictly to loopback (127.0.0.1:9093),
+# reached only via RBAC-gated kubectl port-forward deploy/flwr-superlink.
 
 apiVersion: v1
 kind: Namespace
@@ -79,8 +80,8 @@ spec:
               address = "127.0.0.1:9093"
               insecure = true
               EOF
-              echo "[INFO] Starting pre-baked Flower SuperLink daemon (FleetAPI :9092, ControlAPI :9093, OpenMetrics :9100)..."
-              exec flower-superlink --insecure --fleet-api-address 0.0.0.0:9092 --control-api-address 0.0.0.0:9093 --disable-runtime-dependency-installation
+              echo "[INFO] Starting pre-baked Flower SuperLink daemon (FleetAPI 0.0.0.0:9092, ControlAPI 127.0.0.1:9093, OpenMetrics :9100)..."
+              exec flower-superlink --insecure --fleet-api-address 0.0.0.0:9092 --control-api-address 127.0.0.1:9093 --disable-runtime-dependency-installation
           env:
             - name: PYTHONUNBUFFERED
               value: "1"
@@ -102,9 +103,6 @@ spec:
           ports:
             - containerPort: 9092
               name: fleet-api
-              protocol: TCP
-            - containerPort: 9093
-              name: exec-api
               protocol: TCP
             - containerPort: 9100
               name: metrics

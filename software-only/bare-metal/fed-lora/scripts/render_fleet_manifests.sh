@@ -116,6 +116,24 @@ if [[ -d "${SOLUTION_ROOT}/data" ]]; then
   DRIFT_COUNT=$((DRIFT_COUNT + 1))
 fi
 
+# Verify copy parity for shared observability.py and central-pod-monitoring.yaml
+OBS_SRC="${SOLUTION_ROOT}/apps/fed-lora/fed_lora/observability.py"
+for obs_copy in \
+  "${SOLUTION_ROOT}/apps/fed-lora/observability.py" \
+  "${SOLUTION_ROOT}/base/flwr-client/observability.py" \
+  "${SOLUTION_ROOT}/base/flwr-server/observability.py"; do
+  if [[ ! -f ${OBS_SRC} || ! -f ${obs_copy} ]] || ! cmp -s "${OBS_SRC}" "${obs_copy}"; then
+    echo "[FAIL] Drift detected between ${OBS_SRC} and ${obs_copy}" >&2
+    DRIFT_COUNT=$((DRIFT_COUNT + 1))
+  fi
+done
+if ! cmp -s \
+  "${SOLUTION_ROOT}/base/monitoring/central-pod-monitoring.yaml" \
+  "${SOLUTION_ROOT}/base/flwr-server/central-pod-monitoring.yaml"; then
+  echo "[FAIL] Drift detected between base/monitoring/central-pod-monitoring.yaml and base/flwr-server/central-pod-monitoring.yaml" >&2
+  DRIFT_COUNT=$((DRIFT_COUNT + 1))
+fi
+
 if [[ ${DRIFT_COUNT} -gt 0 ]]; then
   echo "[FAIL] FleetPackage manifest verification failed with ${DRIFT_COUNT} error(s)." >&2
   exit 1

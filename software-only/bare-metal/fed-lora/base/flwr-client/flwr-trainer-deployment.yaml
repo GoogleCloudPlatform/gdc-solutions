@@ -153,9 +153,11 @@ spec:
             - |
               set -e
               mkdir -p /mnt/models/adapters \
+                       /mnt/models/canary-reports \
                        /mnt/models/huggingface \
                        /mnt/models/edge-data/store-1 \
                        /mnt/models/edge-data/store-2 \
+                       /mnt/models/round-0-template \
                        /mnt/models/store1-local-adapter \
                        /mnt/models/store2-local-adapter \
                        /mnt/models/store-fed-lora-round-1 \
@@ -164,14 +166,18 @@ spec:
               chown 1000:2000 /mnt/models
               chmod 2775 /mnt/models
               chmod -R 2775 /mnt/models/adapters \
+                            /mnt/models/canary-reports \
                             /mnt/models/edge-data \
+                            /mnt/models/round-0-template \
                             /mnt/models/store1-local-adapter \
                             /mnt/models/store2-local-adapter \
                             /mnt/models/store-fed-lora-round-1 \
                             /mnt/models/store-fed-lora-candidate \
                             /mnt/models/store-fed-lora-promoted
               chown -R 1000:2000 /mnt/models/adapters \
+                                 /mnt/models/canary-reports \
                                  /mnt/models/edge-data \
+                                 /mnt/models/round-0-template \
                                  /mnt/models/store1-local-adapter \
                                  /mnt/models/store2-local-adapter \
                                  /mnt/models/store-fed-lora-round-1 \
