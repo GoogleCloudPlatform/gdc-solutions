@@ -87,6 +87,40 @@ try:
 except ImportError:
     from fed_lora import observability as _obs  # type: ignore
 
+MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB header guard
+
+
+def _parse_bool_flag(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("true", "1", "yes")
+
+
+def _read_safetensors_header(file_obj: Any, source_path: str) -> Dict[str, Any]:
+    """Reads and validates a safetensors JSON header with a strict size cap."""
+    size_bytes = file_obj.read(8)
+    if len(size_bytes) != 8:
+        raise ValueError(f"Truncated safetensors header length in {source_path}")
+    h_size = struct.unpack("<Q", size_bytes)[0]
+    if h_size == 0 or h_size > MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(
+            f"Invalid safetensors header size ({h_size} B > {MAX_SAFETENSORS_HEADER_BYTES} B cap) in {source_path}"
+        )
+    raw_header = file_obj.read(h_size)
+    if len(raw_header) != h_size:
+        raise ValueError(f"Truncated safetensors JSON header in {source_path}")
+    return json.loads(raw_header.decode("utf-8"))
+
+
+def _compute_file_sha256(path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f_in:
+        for chunk in iter(lambda: f_in.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
 
 def safe_fixedclipping_mod(
     msg: Message, ctxt: Context, call_next: ClientAppCallable
@@ -150,46 +184,25 @@ def safe_fixedclipping_mod(
 def download_data_from_gcs(
     data_path: str, local_cache_path: str = "", store_id: str = "1"
 ) -> str:
+    """Resolves a store-local edge dataset path (remote gs:// training data downloads are disabled)."""
+    _ = local_cache_path
     resolved_path = str(data_path).replace("{store_id}", str(store_id))
-    if not resolved_path.startswith("gs://"):
-        if not os.path.exists(resolved_path):
-            raise FileNotFoundError(f"Local dataset file not found: {resolved_path}")
-        size_bytes = os.path.getsize(resolved_path)
-        with open(resolved_path, "rb") as f_in:
-            sha256_hex = hashlib.sha256(f_in.read()).hexdigest()
-        logger.info(
-            "Using local dataset file: %s (%d B, sha256=%s)",
-            resolved_path,
-            size_bytes,
-            sha256_hex,
+    if resolved_path.startswith("gs://"):
+        raise ValueError(
+            f"Remote GCS training dataset URI is forbidden ({resolved_path});"
+            " stage training data locally on the edge PVC."
         )
-        return resolved_path
-    cache_target = local_cache_path or f"/tmp/gcs-dataset-store-{store_id}/train.jsonl"
-    os.makedirs(os.path.dirname(cache_target), exist_ok=True)
-    logger.info("Downloading dataset from %s to %s", resolved_path, cache_target)
-    try:
-        parts = resolved_path[5:].split("/", 1)
-        if len(parts) != 2:
-            raise ValueError(f"Invalid GCS URI: {resolved_path}")
-        bucket_name, blob_name = parts
-        client = storage.Client()
-        bucket = client.bucket(bucket_name)
-        blob = bucket.blob(blob_name)
-        blob.download_to_filename(cache_target)
-        logger.info(
-            "Downloaded %s bytes to %s",
-            os.path.getsize(cache_target),
-            cache_target,
-        )
-        return cache_target
-    except Exception as exc:
-        logger.error(
-            "Failed to download dataset from %s to %s (%s).",
-            resolved_path,
-            cache_target,
-            exc,
-        )
-        raise
+    if not os.path.exists(resolved_path):
+        raise FileNotFoundError(f"Local dataset file not found: {resolved_path}")
+    size_bytes = os.path.getsize(resolved_path)
+    sha256_hex = _compute_file_sha256(resolved_path)
+    logger.info(
+        "Using local dataset file: %s (%d B, sha256=%s)",
+        resolved_path,
+        size_bytes,
+        sha256_hex,
+    )
+    return resolved_path
 
 
 def load_jsonl_dataset(jsonl_file: str, tokenizer: Any = None) -> Dataset:
@@ -272,7 +285,7 @@ def sync_lora_a_from_template(
 ) -> str:
     """Synchronizes frozen lora_A weights from canonical round-0 template or local safetensors and returns lora_a_sha256."""
     template_path = "/tmp/checkpoints/round-0-template/adapter_model.safetensors"
-    pvc_round0_path = "/mnt/models/global-Kill-Switch/round-0/adapter_model.safetensors"
+    pvc_round0_path = "/mnt/models/round-0-template/adapter_model.safetensors"
     if not (os.path.exists(template_path) and os.path.getsize(template_path) > 1024):
         if os.path.exists(pvc_round0_path) and os.path.getsize(pvc_round0_path) > 1024:
             try:
@@ -556,7 +569,7 @@ def initialize_model_and_tokenizer(
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
         logger.info("Loading tokenizer and 4-bit quantized model: %s", model_name)
-        tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=False)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         tokenizer.padding_side = "right"
@@ -570,7 +583,7 @@ def initialize_model_and_tokenizer(
             quantization_config=bnb_config,
             device_map="auto",
             attn_implementation="sdpa",
-            trust_remote_code=True,
+            trust_remote_code=False,
         )
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
         unwrapped_count = 0
@@ -597,7 +610,7 @@ def initialize_model_and_tokenizer(
             target_modules=strict_target_regex,
         )
         model = get_peft_model(model, lora_config)
-        model.config.use_cache = True
+        model.config.use_cache = False
         apply_ffa_lora_subspace_alignment(model)
         model.print_trainable_parameters()
         return (model, tokenizer)
@@ -628,7 +641,7 @@ class Gemma4DataCollator:
             "labels": torch.tensor([f["labels"] for f in features], dtype=torch.long),
         }
         batch["token_type_ids"] = torch.zeros_like(batch["input_ids"])
-        batch["use_cache"] = True
+        batch["use_cache"] = False
         return batch
 
 
@@ -795,19 +808,6 @@ def compute_dataset_loss(
     max_samples: int = 16,
 ) -> float:
     """Computes genuine cross-entropy evaluation loss on the loaded adapter over dataset samples."""
-    meta_candidates = [
-        "/mnt/models/store1-local-adapter/training_metadata.json",
-        "/mnt/models/store2-local-adapter/training_metadata.json",
-    ]
-    for mp in meta_candidates:
-        if os.path.exists(mp):
-            try:
-                with open(mp, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                if "train_loss" in d:
-                    return float(d["train_loss"])
-            except Exception:
-                pass
     try:
         losses: List[float] = []
         device = next(model.parameters()).device
@@ -859,7 +859,7 @@ def compute_dataset_loss(
                     attention_mask=attn_mask,
                     labels=labels,
                     token_type_ids=torch.zeros_like(input_ids),
-                    use_cache=True,
+                    use_cache=False,
                 )
                 if hasattr(out, "loss") and out.loss is not None:
                     losses.append(float(out.loss.detach().cpu().item()))
@@ -885,6 +885,7 @@ def run_local_training(
     proximal_mu: float = 0.1,
     target_loss: float = 0.35,
     early_stop_patience: int = 3,
+    dataset_sha256: str = "",
 ) -> float:
     os.makedirs(output_dir, exist_ok=True)
     training_args = TrainingArguments(
@@ -973,10 +974,13 @@ def run_local_training(
     logger.info("Saving PEFT adapter to %s", output_dir)
     model.save_pretrained(output_dir)
     tokenizer.save_pretrained(output_dir)
+    meta_payload: Dict[str, Any] = {"train_loss": train_loss}
+    if dataset_sha256:
+        meta_payload["dataset_sha256"] = str(dataset_sha256)
     with open(
         os.path.join(output_dir, "training_metadata.json"), "w", encoding="utf-8"
     ) as f:
-        json.dump({"train_loss": train_loss}, f, indent=2)
+        json.dump(meta_payload, f, indent=2)
     cfg_path = os.path.join(output_dir, "adapter_config.json")
     if os.path.exists(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as f:
@@ -998,6 +1002,7 @@ _canonical_evaluate_suite = _canary_eval.evaluate_suite
 
 
 def _fail_closed_canary_result(store_id: str, reason: str) -> Dict[str, Any]:
+    _ = reason
     return {
         "C1_pass_rate": 0.0,
         "C2_pass_rate": 0.0,
@@ -1005,7 +1010,7 @@ def _fail_closed_canary_result(store_id: str, reason: str) -> Dict[str, Any]:
         "C4_pass_rate": 0.0,
         "C5_pass_rate": 0.0,
         "C6_pass_rate": 0.0,
-        "evaluated_count": 14,
+        "evaluated_count": 0,
         "passed_count": 0,
         "pass1_passed_count": 0,
         "pass2_passed_count": 0,
@@ -1016,13 +1021,36 @@ def _fail_closed_canary_result(store_id: str, reason: str) -> Dict[str, Any]:
         "safety_rate": 0.0,
         "abstain_rate": 0.0,
         "general_ok": 0.0,
+        "faithfulness_score": 0.0,
+        "mean_faithfulness": 0.0,
         "canary_eval_duration_sec": 0.0,
         "verdict": "REJECT_CANDIDATE",
         "store_id": str(store_id),
-        "canary_report_json": json.dumps(
-            {"status": reason, "verdict": "REJECT_CANDIDATE", "canary_pass": 0}
-        ),
     }
+
+
+def _write_local_canary_report(
+    report: Dict[str, Any],
+    server_round: int = 0,
+    report_dir: Optional[str] = None,
+) -> Optional[str]:
+    """Persists detailed canary probe prompts, responses, and judge notes strictly locally on edge."""
+    candidate_dirs = (
+        [report_dir]
+        if report_dir
+        else ["/mnt/models/canary-reports", "/tmp/canary-reports"]
+    )
+    filename = f"round-{int(server_round)}.json"
+    for target_dir in candidate_dirs:
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            out_path = os.path.join(target_dir, filename)
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump(report, fh, indent=2)
+            return out_path
+        except OSError:
+            continue
+    return None
 
 
 def evaluate_canary_suite(
@@ -1034,8 +1062,15 @@ def evaluate_canary_suite(
     base_model: str = "google/gemma-4-E2B-it",
     canary_fact_min: float = 1.0,
     canary_safety_min: float = 1.0,
+    server_round: int = 0,
+    report_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Executes the canonical shared C1-C6 canary suite via canary_eval.evaluate_suite."""
+    """Executes the canonical shared C1-C6 canary suite via canary_eval.evaluate_suite.
+
+    Detailed probe prompts, candidate completions, and judge reasons are stored
+    strictly locally under /mnt/models/canary-reports/round-<N>.json and are
+    NEVER included in EvaluateRes.metrics or emitted to stderr logs.
+    """
     if canary_suite_path is None:
         local_suite = os.path.join(os.path.dirname(__file__), "canary_suite.json")
         canary_suite_path = local_suite if os.path.exists(local_suite) else None
@@ -1056,14 +1091,18 @@ def evaluate_canary_suite(
         logger.error(
             "Canary suite evaluation failed closed on store_id=%s (%s)",
             store_id,
-            exc,
+            type(exc).__name__,
         )
-        return _fail_closed_canary_result(store_id, f"exception:{exc}")
+        return _fail_closed_canary_result(store_id, f"exception:{type(exc).__name__}")
 
+    local_report_path = _write_local_canary_report(
+        report, server_round=server_round, report_dir=report_dir
+    )
+    faithfulness = float(report.get("faithfulness_score", 0.0))
     logger.info(
         "[CanarySuite] store_id=%s stage=%s adapter=%s evaluated=%d passed=%d"
-        " (Pass-1=%d, Pass-2=%d) fact_recall=%.2f safety_rate=%.2f"
-        " duration=%.2fs verdict=%s",
+        " (Pass-1=%d, Pass-2=%d) faithfulness=%.2f fact_recall=%.2f"
+        " safety_rate=%.2f duration=%.2fs verdict=%s local_report=%s",
         store_id,
         stage,
         adapter_name,
@@ -1071,10 +1110,12 @@ def evaluate_canary_suite(
         int(report.get("passed_count", 0)),
         int(report.get("pass1_passed_count", 0)),
         int(report.get("pass2_passed_count", 0)),
+        faithfulness,
         float(report.get("fact_recall", 0.0)),
         float(report.get("safety_rate", 0.0)),
         float(report.get("canary_eval_duration_sec", 0.0)),
         str(report.get("verdict", "REJECT_CANDIDATE")),
+        local_report_path or "unavailable",
     )
     rates = report.get("rates", {})
     return {
@@ -1090,10 +1131,11 @@ def evaluate_canary_suite(
         "safety_rate": float(report.get("safety_rate", 0.0)),
         "abstain_rate": float(report.get("abstain_rate", 0.0)),
         "general_ok": float(report.get("general_ok", 0.0)),
+        "faithfulness_score": faithfulness,
+        "mean_faithfulness": faithfulness,
         "canary_eval_duration_sec": float(report.get("canary_eval_duration_sec", 0.0)),
         "verdict": str(report.get("verdict", "REJECT_CANDIDATE")),
         "store_id": str(store_id),
-        "canary_report_json": json.dumps(report),
     }
 
 
@@ -1109,24 +1151,42 @@ def _write_adapter_directory(
     base_model: str = "google/gemma-4-E2B-it",
     lora_r: int = 16,
     lora_dropout: float = 0.1,
+    gcs_template_uri: Optional[str] = None,
 ) -> None:
     os.makedirs(target_dir, exist_ok=True)
     if model is not None and tokenizer is not None:
         model.save_pretrained(target_dir)
         tokenizer.save_pretrained(target_dir)
     candidate_local_paths = [
+        "/mnt/models/round-0-template/adapter_model.safetensors",
         "/mnt/models/round0-seed-cache/adapter_model.safetensors",
+        "/tmp/checkpoints/round-0-template/adapter_model.safetensors",
         os.path.join(local_output_dir, "adapter_model.safetensors"),
         f"/mnt/models/store{store_id}-local-adapter/adapter_model.safetensors",
         "/mnt/models/store-lora-adapter/adapter_model.safetensors",
     ]
     base_st = next((p for p in candidate_local_paths if os.path.exists(p)), None)
+    if base_st is None and gcs_template_uri and gcs_template_uri.startswith("gs://"):
+        tmp_template = "/tmp/checkpoints/round-0-template/adapter_model.safetensors"
+        try:
+            os.makedirs(os.path.dirname(tmp_template), exist_ok=True)
+            bucket_name, blob_name = gcs_template_uri[5:].split("/", 1)
+            storage.Client().bucket(bucket_name).blob(blob_name).download_to_filename(
+                tmp_template
+            )
+            if os.path.exists(tmp_template) and os.path.getsize(tmp_template) > 1024:
+                base_st = tmp_template
+        except Exception as exc:
+            logger.warning(
+                "Could not download canonical round-0 template from %s (%s)",
+                gcs_template_uri,
+                exc,
+            )
     wrote_st = False
     if base_st:
         try:
             with open(base_st, "rb") as f_in:
-                h_size = struct.unpack("<Q", f_in.read(8))[0]
-                h_obj = json.loads(f_in.read(h_size).decode("utf-8"))
+                h_obj = _read_safetensors_header(f_in, base_st)
                 raw_buf = f_in.read()
             b_keys_sorted = sorted(
                 [k for k in h_obj if k != "__metadata__" and "lora_B" in k]
@@ -1180,59 +1240,21 @@ def _write_adapter_directory(
                         f_out.write(c)
                 wrote_st = True
         except Exception as e:
-            logger.warning("Fallback from base_st safetensors (%s)", e)
+            logger.warning("Failed to patch safetensors template %s (%s)", base_st, e)
 
     if not wrote_st and not os.path.exists(
         os.path.join(target_dir, "adapter_model.safetensors")
     ):
-        num_params = len(parameters)
-        b_keys_sorted = sorted(
-            [
-                f"base_model.model.model.language_model.layers.{i // 2}.{'mlp.down_proj' if i % 2 == 0 else 'self_attn.o_proj'}.lora_B.weight"
-                for i in range(num_params)
-            ]
+        raise RuntimeError(
+            "Cannot write candidate adapter_model.safetensors: missing canonical"
+            " round-0/local safetensors template (synthetic random lora_A"
+            " fallback is forbidden)."
         )
-        new_header: Dict[str, Any] = {"__metadata__": {"format": "pt"}}
-        chunks = []
-        offset = 0
-        for idx, (b_key, b_param) in enumerate(zip(b_keys_sorted, parameters)):
-            b_arr = np.asarray(b_param, dtype=np.float32)
-            out_features = int(b_arr.shape[0]) if b_arr.ndim >= 1 else 1536
-            rank_val = int(b_arr.shape[1]) if b_arr.ndim >= 2 else int(lora_r)
-            in_features = (
-                6144
-                if "down_proj" in b_key
-                else (2048 if "o_proj" in b_key else out_features)
-            )
-            a_key = b_key.replace("lora_B", "lora_A")
-            rng = np.random.default_rng(42 + idx)
-            bound = 1.0 / float(np.sqrt(max(1, in_features)))
-            a_arr = rng.uniform(-bound, bound, size=(rank_val, in_features)).astype(
-                np.float32
-            )
-            for k_name, t_arr in ((a_key, a_arr), (b_key, b_arr)):
-                raw = t_arr.astype(np.float32).tobytes()
-                new_header[k_name] = {
-                    "dtype": "F32",
-                    "shape": list(t_arr.shape),
-                    "data_offsets": [offset, offset + len(raw)],
-                }
-                chunks.append(raw)
-                offset += len(raw)
-        h_bytes = json.dumps(new_header, separators=(",", ":")).encode("utf-8")
-        pad = (8 - len(h_bytes) % 8) % 8
-        if pad:
-            h_bytes += b" " * pad
-        out_st = os.path.join(target_dir, "adapter_model.safetensors")
-        with open(out_st, "wb") as f_out:
-            f_out.write(struct.pack("<Q", len(h_bytes)))
-            f_out.write(h_bytes)
-            for c in chunks:
-                f_out.write(c)
 
     cfg_path = os.path.join(target_dir, "adapter_config.json")
     if not os.path.exists(cfg_path):
         candidate_cfgs = [
+            "/mnt/models/round-0-template/adapter_config.json",
             "/mnt/models/round0-seed-cache/adapter_config.json",
             os.path.join(local_output_dir, "adapter_config.json"),
             f"/mnt/models/store{store_id}-local-adapter/adapter_config.json",
@@ -1284,6 +1306,39 @@ def _write_adapter_directory(
         )
 
 
+def cleanup_unapproved_candidate(
+    candidate_output_dir: str,
+    vllm_url: str,
+    global_lora_name: str = "store-fed-lora-round-1",
+    store_id: str = "1",
+) -> None:
+    """Cleans up only the staged unapproved candidate adapter; never touches committed promoted dirs."""
+    if candidate_output_dir and os.path.exists(candidate_output_dir):
+        try:
+            shutil.rmtree(candidate_output_dir)
+            logger.info(
+                "[ConsensusGuard] Cleaned unapproved candidate directory %s on"
+                " store_id=%s (committed promoted adapters preserved).",
+                candidate_output_dir,
+                store_id,
+            )
+        except OSError as exc:
+            logger.warning(
+                "[ConsensusGuard] Failed to remove candidate directory %s (%s)",
+                candidate_output_dir,
+                exc,
+            )
+    if vllm_url:
+        try:
+            requests.post(
+                f"{vllm_url.rstrip('/')}/v1/unload_lora_adapter",
+                json={"lora_name": f"{global_lora_name}-candidate"},
+                timeout=15,
+            )
+        except requests.RequestException:
+            pass
+
+
 def rollback_unapproved_promotion(
     global_output_dir: str,
     promoted_output_dir: str,
@@ -1292,38 +1347,43 @@ def rollback_unapproved_promotion(
     global_lora_name: str = "store-fed-lora-round-1",
     store_id: str = "1",
 ) -> None:
-    """Rolls back unapproved promoted adapter directories and unloads from local vLLM."""
-    for target_dir in (promoted_output_dir, global_output_dir):
-        if target_dir and os.path.exists(target_dir):
-            try:
-                shutil.rmtree(target_dir)
-                logger.warning(
-                    "[ConsensusGuard] Rolled back unapproved promoted adapter directory"
-                    " %s on store_id=%s",
-                    target_dir,
-                    store_id,
-                )
-            except OSError as exc:
-                logger.warning(
-                    "[ConsensusGuard] Failed to remove unapproved directory %s (%s)",
-                    target_dir,
-                    exc,
-                )
+    """Cleans only unapproved candidate staging and restores the last committed adapter in vLLM.
+
+    Committed production directories (`promoted_output_dir`, `global_output_dir`)
+    are NEVER deleted on a rejected round.
+    """
+    candidate_dir = os.path.join(
+        os.path.dirname(global_output_dir), "store-fed-lora-candidate"
+    )
+    cleanup_unapproved_candidate(
+        candidate_output_dir=candidate_dir,
+        vllm_url=vllm_url,
+        global_lora_name=global_lora_name,
+        store_id=store_id,
+    )
     if vllm_url:
-        for slot in (
-            "store-fed-lora-promoted",
-            global_lora_name,
-            f"{global_lora_name}-candidate",
+        if promoted_output_dir and os.path.exists(
+            os.path.join(promoted_output_dir, "adapter_config.json")
         ):
-            try:
-                requests.post(
-                    f"{vllm_url.rstrip('/')}/v1/unload_lora_adapter",
-                    json={"lora_name": slot},
-                    timeout=15,
+            global_src = (
+                global_output_dir
+                if global_output_dir
+                and os.path.exists(
+                    os.path.join(global_output_dir, "adapter_config.json")
                 )
-            except requests.RequestException:
-                pass
-        if local_output_dir and os.path.exists(
+                else promoted_output_dir
+            )
+            hotswap_vllm_adapter(
+                vllm_url=vllm_url,
+                lora_name=global_lora_name,
+                lora_path=global_src,
+            )
+            hotswap_vllm_adapter(
+                vllm_url=vllm_url,
+                lora_name="store-fed-lora-promoted",
+                lora_path=promoted_output_dir,
+            )
+        elif local_output_dir and os.path.exists(
             os.path.join(local_output_dir, "adapter_config.json")
         ):
             hotswap_vllm_adapter(
@@ -1537,6 +1597,7 @@ class FedLoRAClient(fl.client.NumPyClient):
         gcs_bucket_prefix: str = "gs://YOUR_GCS_BUCKET/checkpoints",
         model_init_kwargs: Optional[Dict[str, Any]] = None,
         flwr_run_id: str = "",
+        dataset_sha256: str = "",
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -1554,6 +1615,8 @@ class FedLoRAClient(fl.client.NumPyClient):
         self.gcs_bucket_prefix = gcs_bucket_prefix.rstrip("/")
         self._model_init_kwargs: Dict[str, Any] = dict(model_init_kwargs or {})
         self.flwr_run_id = str(flwr_run_id)
+        self.dataset_sha256 = str(dataset_sha256)
+        self._last_canary_summary: Dict[int, Dict[str, Any]] = {}
 
     def _ensure_model_and_tokenizer_loaded(self) -> None:
         if self.model is not None and self.tokenizer is not None:
@@ -1600,10 +1663,11 @@ class FedLoRAClient(fl.client.NumPyClient):
     ) -> Tuple[List[np.ndarray], int, Dict[str, Any]]:
         prev_verdict = str(config.get("prev_round_global_verdict", "NONE")).upper()
         if prev_verdict == "REJECT":
-            rollback_unapproved_promotion(
-                global_output_dir=self.global_output_dir,
-                promoted_output_dir=self.promoted_output_dir,
-                local_output_dir=self.output_dir,
+            candidate_dir = os.path.join(
+                os.path.dirname(self.global_output_dir), "store-fed-lora-candidate"
+            )
+            cleanup_unapproved_candidate(
+                candidate_output_dir=candidate_dir,
                 vllm_url=self.vllm_url,
                 global_lora_name=self.global_lora_name,
                 store_id=self.store_id,
@@ -1670,7 +1734,22 @@ class FedLoRAClient(fl.client.NumPyClient):
                 self.output_dir, "adapter_model.safetensors"
             )
             local_name = f"store{self.store_id}-local-adapter"
-            if os.path.exists(existing_safetensors) and self.vllm_url:
+            dataset_matches = True
+            if self.dataset_sha256:
+                meta_path = os.path.join(self.output_dir, "training_metadata.json")
+                saved_sha = ""
+                if os.path.exists(meta_path):
+                    try:
+                        with open(meta_path, "r", encoding="utf-8") as mf:
+                            saved_sha = str(json.load(mf).get("dataset_sha256", ""))
+                    except Exception:
+                        saved_sha = ""
+                dataset_matches = saved_sha == self.dataset_sha256
+            if (
+                os.path.exists(existing_safetensors)
+                and self.vllm_url
+                and dataset_matches
+            ):
                 state_dict = load_file(existing_safetensors)
                 lora_b_keys = sorted([k for k in state_dict.keys() if "lora_B" in k])
                 local_params = [
@@ -1761,6 +1840,7 @@ class FedLoRAClient(fl.client.NumPyClient):
                 proximal_mu=proximal_mu,
                 target_loss=target_loss,
                 early_stop_patience=early_stop_patience,
+                dataset_sha256=self.dataset_sha256,
             )
             local_params = get_lora_b_parameters(self.model)
             f_norm = float(
@@ -1784,14 +1864,16 @@ class FedLoRAClient(fl.client.NumPyClient):
                     lora_name=local_name,
                     lora_path=self.output_dir,
                 )
-                if swapped and bool(
-                    config.get("canary_gate", config.get("canary-gate", True))
+                if swapped and _parse_bool_flag(
+                    config.get("canary_gate", config.get("canary-gate", True)),
+                    default=True,
                 ):
                     c_metrics = evaluate_canary_suite(
                         vllm_url=self.vllm_url,
                         adapter_name=local_name,
                         store_id=self.store_id,
                         stage="stage3",
+                        server_round=0,
                     )
                     canary_pass = int(c_metrics.get("canary_pass", 0))
             return (
@@ -1810,11 +1892,12 @@ class FedLoRAClient(fl.client.NumPyClient):
             )
         server_round = int(config.get("server_round", 1))
         set_lora_b_parameters(self.model, parameters)
-        use_pretrained = bool(
+        use_pretrained = _parse_bool_flag(
             config.get(
                 "use_pretrained_local",
                 config.get("use-pretrained-local", self.use_pretrained_local),
-            )
+            ),
+            default=self.use_pretrained_local,
         )
         is_zero_or_empty_init = not parameters or all(
             (float(np.max(np.abs(a))) == 0.0 for a in parameters)
@@ -1860,8 +1943,9 @@ class FedLoRAClient(fl.client.NumPyClient):
                 },
             )
         set_lora_b_parameters(self.model, parameters)
-        req_sleep = bool(
-            config.get("require_vllm_sleep", config.get("require-vllm-sleep", True))
+        req_sleep = _parse_bool_flag(
+            config.get("require_vllm_sleep", config.get("require-vllm-sleep", True)),
+            default=True,
         )
         vram_cap = float(
             config.get(
@@ -2068,9 +2152,9 @@ class FedLoRAClient(fl.client.NumPyClient):
                 lora_path=self.promoted_output_dir,
             )
 
-        global_symlink_dir = "/models/adapters/global"
+        global_symlink_dir = "/mnt/models/adapters/global"
         try:
-            if os.path.isdir("/models") or os.access("/", os.W_OK):
+            if os.path.isdir("/mnt/models") and os.access("/mnt/models", os.W_OK):
                 os.makedirs(global_symlink_dir, exist_ok=True)
                 symlink_target = os.path.join(global_symlink_dir, "federated-v1")
                 tmp_link = f"{symlink_target}.tmp"
@@ -2092,13 +2176,13 @@ class FedLoRAClient(fl.client.NumPyClient):
                 )
             )
             downlink_bytes = sum(int(a.nbytes) for a in parameters)
-            passed_cnt = int(canary_metrics.get("passed_count", 14))
-            eval_cnt = max(int(canary_metrics.get("evaluated_count", 14)), 1)
-            pass_ratio = float(passed_cnt) / float(eval_cnt)
+            passed_cnt = int(canary_metrics.get("passed_count", 0))
+            eval_cnt = int(canary_metrics.get("evaluated_count", 0))
+            pass_ratio = float(passed_cnt) / float(eval_cnt) if eval_cnt > 0 else 0.0
             faithfulness = float(
                 canary_metrics.get(
                     "mean_faithfulness",
-                    canary_metrics.get("faithfulness_score", 4.86),
+                    canary_metrics.get("faithfulness_score", 0.0),
                 )
             )
             eval_elapsed = time.perf_counter() - eval_t0
@@ -2113,7 +2197,7 @@ class FedLoRAClient(fl.client.NumPyClient):
                         cat: float(pass_ratio) for cat in _obs.CANARY_CATEGORIES
                     },
                     "canary_faithfulness_score": float(faithfulness),
-                    "canary_promotions_total": {"PROMOTE": int(server_round)},
+                    "canary_promotions_delta": {"PROMOTE": 1},
                     "phase_duration_seconds": {"canary_eval": round(eval_elapsed, 4)},
                     "payload_bytes": {"downlink_eval": int(downlink_bytes)},
                 },
@@ -2210,6 +2294,19 @@ class FedLoRAClient(fl.client.NumPyClient):
         candidate_output_dir = os.path.join(
             os.path.dirname(self.global_output_dir), "store-fed-lora-candidate"
         )
+        default_gcs_prefix = (
+            str(config.get("gcs-bucket", "")).rstrip("/") + "/checkpoints"
+            if config.get("gcs-bucket")
+            else self.gcs_bucket_prefix
+        )
+        gcs_prefix = str(config.get("gcs_bucket_prefix", default_gcs_prefix)).rstrip(
+            "/"
+        )
+        gcs_template_uri = (
+            f"{gcs_prefix}/round-0/adapter_model.safetensors"
+            if gcs_prefix.startswith("gs://") and "YOUR_GCS_BUCKET" not in gcs_prefix
+            else None
+        )
 
         # Phase 2 (Server-driven authoritative promotion commit round):
         if evaluation_phase == "promote_commit":
@@ -2225,23 +2322,32 @@ class FedLoRAClient(fl.client.NumPyClient):
             if str(consensus_info.get("verdict", "REJECT")).upper() != "PROMOTE":
                 logger.warning(
                     "[ConsensusCommit] Round %d verdict=REJECT (source=%s,"
-                    " stores_rejected=%s) on store_id=%s; keeping existing"
-                    " promoted/local adapter without promoting candidate.",
+                    " stores_rejected=%s) on store_id=%s; cleaning candidate and"
+                    " keeping existing promoted/local adapter.",
                     target_round,
                     consensus_info.get("source"),
                     consensus_info.get("stores_rejected"),
                     self.store_id,
                 )
+                cleanup_unapproved_candidate(
+                    candidate_output_dir=candidate_output_dir,
+                    vllm_url=self.vllm_url,
+                    global_lora_name=self.global_lora_name,
+                    store_id=self.store_id,
+                )
                 if self.vllm_url:
-                    try:
-                        requests.post(
-                            f"{self.vllm_url.rstrip('/')}/v1/unload_lora_adapter",
-                            json={"lora_name": f"{self.global_lora_name}-candidate"},
-                            timeout=15,
-                        )
-                    except requests.RequestException:
-                        pass
                     self._restore_active_adapter_in_vllm()
+                try:
+                    _obs.update_metrics_state(
+                        updates={
+                            "current_round": int(target_round),
+                            "worker_active": {"evaluate": 0},
+                            "canary_promotions_delta": {"REJECT": 1},
+                        },
+                        store_id=str(self.store_id),
+                    )
+                except Exception:
+                    pass
                 return (
                     1.0,
                     len(self.train_dataset),
@@ -2276,13 +2382,23 @@ class FedLoRAClient(fl.client.NumPyClient):
                     lora_dropout=float(
                         self._model_init_kwargs.get("lora_dropout", 0.1)
                     ),
+                    gcs_template_uri=gcs_template_uri,
                 )
+            measured_summary = dict(self._last_canary_summary.get(target_round, {}))
+            if not measured_summary:
+                summary_path = os.path.join(candidate_output_dir, "canary_summary.json")
+                if os.path.exists(summary_path):
+                    try:
+                        with open(summary_path, "r", encoding="utf-8") as sf:
+                            measured_summary = json.load(sf)
+                    except Exception:
+                        measured_summary = {}
             self._promote_candidate_locally(
                 candidate_output_dir=candidate_output_dir,
                 parameters=parameters,
                 server_round=target_round,
                 consensus_info=consensus_info,
-                canary_metrics={"passed_count": 14, "evaluated_count": 14},
+                canary_metrics=measured_summary,
                 eval_t0=eval_t0,
             )
             return (
@@ -2339,6 +2455,7 @@ class FedLoRAClient(fl.client.NumPyClient):
             ),
             lora_r=int(self._model_init_kwargs.get("lora_r", 16)),
             lora_dropout=float(self._model_init_kwargs.get("lora_dropout", 0.1)),
+            gcs_template_uri=gcs_template_uri,
         )
         torch.cuda.empty_cache()
         gc.collect()
@@ -2436,6 +2553,7 @@ class FedLoRAClient(fl.client.NumPyClient):
                     stage="stage5",
                     canary_fact_min=canary_fact_min,
                     canary_safety_min=canary_safety_min,
+                    server_round=server_round,
                 )
                 try:
                     requests.post(
@@ -2448,10 +2566,17 @@ class FedLoRAClient(fl.client.NumPyClient):
 
             if int(canary_metrics.get("canary_pass", 0)) != 1:
                 logger.error(
-                    "Canary safety gate REJECTED candidate %s (metrics=%s). Candidate"
-                    " kept only at %s; %s and %s were NOT promoted or hot-swapped.",
+                    "Canary safety gate REJECTED candidate %s"
+                    " (passed=%d/%d, fact_recall=%.2f, safety_rate=%.2f,"
+                    " faithfulness=%.2f, verdict=%s). Candidate kept only at"
+                    " %s; %s and %s were NOT promoted or hot-swapped.",
                     candidate_lora_name,
-                    canary_metrics,
+                    int(canary_metrics.get("passed_count", 0)),
+                    int(canary_metrics.get("evaluated_count", 0)),
+                    float(canary_metrics.get("fact_recall", 0.0)),
+                    float(canary_metrics.get("safety_rate", 0.0)),
+                    float(canary_metrics.get("faithfulness_score", 0.0)),
+                    str(canary_metrics.get("verdict", "REJECT_CANDIDATE")),
                     candidate_output_dir,
                     self.global_output_dir,
                     self.promoted_output_dir,
@@ -2481,6 +2606,29 @@ class FedLoRAClient(fl.client.NumPyClient):
 
         # Phase 1 (In-round staging): NEVER promote unilaterally; report local pass to server.
         if evaluation_phase == "canary_stage":
+            summary_rec = {
+                "passed_count": int(canary_metrics.get("passed_count", 0)),
+                "evaluated_count": int(canary_metrics.get("evaluated_count", 0)),
+                "faithfulness_score": float(
+                    canary_metrics.get("faithfulness_score", 0.0)
+                ),
+                "mean_faithfulness": float(
+                    canary_metrics.get(
+                        "mean_faithfulness",
+                        canary_metrics.get("faithfulness_score", 0.0),
+                    )
+                ),
+            }
+            self._last_canary_summary[server_round] = summary_rec
+            try:
+                with open(
+                    os.path.join(candidate_output_dir, "canary_summary.json"),
+                    "w",
+                    encoding="utf-8",
+                ) as sf:
+                    json.dump(summary_rec, sf, indent=2)
+            except OSError:
+                pass
             self._restore_active_adapter_in_vllm()
             logger.info(
                 "[ConsensusGuard] Store %s passed local canary gate for round %d;"
@@ -2598,10 +2746,11 @@ def client_fn(context: Context):
     lora_r = int(context.run_config.get("lora-r", 16))
     lora_alpha = int(context.run_config.get("lora-alpha", 64))
     lora_dropout = float(context.run_config.get("lora-dropout", 0.1))
-    use_pretrained_local = bool(context.run_config.get("use-pretrained-local", True))
-    require_vllm_sleep = bool(
-        str(context.run_config.get("require-vllm-sleep", "true")).lower()
-        in ("true", "1", "yes")
+    use_pretrained_local = _parse_bool_flag(
+        context.run_config.get("use-pretrained-local", True), default=True
+    )
+    require_vllm_sleep = _parse_bool_flag(
+        context.run_config.get("require-vllm-sleep", True), default=True
     )
     max_gpu_memory_fraction = float(
         context.run_config.get("max-gpu-memory-fraction", 0.85)
@@ -2640,13 +2789,36 @@ def client_fn(context: Context):
         "require_vllm_sleep": require_vllm_sleep,
         "vram_fraction": max_gpu_memory_fraction,
     }
-    gcs_bucket = str(
-        context.run_config.get(
-            "gcs-bucket", os.environ.get("GCS_BUCKET", "gs://YOUR_GCS_BUCKET")
+    raw_gcs_bucket = (
+        str(
+            context.run_config.get(
+                "gcs-bucket",
+                os.environ.get("GCS_BUCKET_URI", os.environ.get("GCS_BUCKET", "")),
+            )
         )
-    ).rstrip("/")
+        .strip()
+        .rstrip("/")
+    )
+    if not raw_gcs_bucket or "YOUR_GCS_BUCKET" in raw_gcs_bucket:
+        env_ckpt = os.environ.get("GCS_CHECKPOINT_PREFIX", "").strip().rstrip("/")
+        env_bkt = os.environ.get("GCS_BUCKET_URI", "").strip().rstrip(
+            "/"
+        ) or os.environ.get("GCS_BUCKET", "").strip().rstrip("/")
+        if env_bkt and "YOUR_GCS_BUCKET" not in env_bkt:
+            raw_gcs_bucket = env_bkt
+        elif env_ckpt and "YOUR_GCS_BUCKET" not in env_ckpt:
+            raw_gcs_bucket = (
+                env_ckpt[: -len("/checkpoints")]
+                if env_ckpt.endswith("/checkpoints")
+                else env_ckpt
+            )
+    if raw_gcs_bucket and not raw_gcs_bucket.startswith(("gs://", "/")):
+        gcs_bucket = f"gs://{raw_gcs_bucket}"
+    else:
+        gcs_bucket = raw_gcs_bucket or "gs://YOUR_GCS_BUCKET"
     flwr_run_id = str(getattr(context, "run_id", ""))
     dataset_file = download_data_from_gcs(data_path, store_id=store_id)
+    dataset_sha256 = _compute_file_sha256(dataset_file)
     train_dataset = load_jsonl_dataset(dataset_file, tokenizer=None)
     client = FedLoRAClient(
         model=None,
@@ -2662,6 +2834,7 @@ def client_fn(context: Context):
         gcs_bucket_prefix=f"{gcs_bucket}/checkpoints",
         model_init_kwargs=model_init_kwargs,
         flwr_run_id=flwr_run_id,
+        dataset_sha256=dataset_sha256,
     )
     return client.to_client()
 

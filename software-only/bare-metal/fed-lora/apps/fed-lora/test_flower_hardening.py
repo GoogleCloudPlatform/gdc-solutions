@@ -170,6 +170,8 @@ def _install_numpy_torch_shim_if_needed() -> None:
             return list(self._params.items())
 
         def save_pretrained(self, output_dir: str):
+            import struct  # pylint: disable=g-import-not-at-top
+
             os.makedirs(output_dir, exist_ok=True)
             cfg_path = os.path.join(output_dir, "adapter_config.json")
             if not os.path.exists(cfg_path):
@@ -177,6 +179,39 @@ def _install_numpy_torch_shim_if_needed() -> None:
                     json.dump(
                         {"lora_alpha": 64, "target_modules": ["o_proj", "down_proj"]}, f
                     )
+            st_path = os.path.join(output_dir, "adapter_model.safetensors")
+            if not os.path.exists(st_path):
+                header = {}
+                chunks = []
+                offset = 0
+                tensors = [
+                    (
+                        "base_model.model.model.language_model.layers.0.self_attn.o_proj.lora_A.weight",
+                        np.ones((4, 4), dtype=np.float32),
+                    ),
+                    (
+                        "base_model.model.model.language_model.layers.0.self_attn.o_proj.lora_B.weight",
+                        np.ones((4, 4), dtype=np.float32),
+                    ),
+                ]
+                for key, arr in tensors:
+                    raw = arr.tobytes()
+                    header[key] = {
+                        "dtype": "F32",
+                        "shape": list(arr.shape),
+                        "data_offsets": [offset, offset + len(raw)],
+                    }
+                    chunks.append(raw)
+                    offset += len(raw)
+                h_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+                pad = (8 - len(h_bytes) % 8) % 8
+                if pad:
+                    h_bytes += b" " * pad
+                with open(st_path, "wb") as f_st:
+                    f_st.write(struct.pack("<Q", len(h_bytes)))
+                    f_st.write(h_bytes)
+                    for chunk in chunks:
+                        f_st.write(chunk)
 
     nn_mod.Module = FakeModule
     F_mod = types.ModuleType("torch.nn.functional")
@@ -728,7 +763,7 @@ class FlowerHardeningTest(unittest.TestCase):
         self.assertEqual(agg_metrics["all_canaries_passed"], 0)
 
     def test_h5_cross_subspace_residual_decomposition_synthetic(self):
-        """Verifies cross-subspace residual projection holds shared refusal R at g_R≈1.0 and boosts orthogonal facts F1, F2 to g_fact≈0.5+gamma (1.06)."""
+        """Verifies cross-subspace residual projection holds shared refusal R at g_R~1.0 and boosts orthogonal facts F1, F2 to g_fact~0.5+gamma (1.06)."""
         rng = np.random.default_rng(123)
         q_mat, _ = np.linalg.qr(rng.normal(0, 1, size=(256, 24)).astype(np.float32))
         u_r = q_mat[:, :8]
@@ -1131,7 +1166,7 @@ class FlowerHardeningTest(unittest.TestCase):
         )
         self.assertEqual(
             hashlib.sha256(s2_bytes).hexdigest(),
-            "96b8baf491d2f4106f7778afb798f7a0a800227e4a8ae1a0b43aa6286189e998",
+            "abd529c9034c318d5ff45155c8a537b3b0a877c231315becdcc562279e4f6aae",
         )
         for env_name in ("store-1", "store-2", "central-aggregator"):
             env_manifest = os.path.join(
@@ -1432,7 +1467,15 @@ class FlowerHardeningTest(unittest.TestCase):
             self.assertEqual(c_doc_r2["stores_passed"], ["1"])
             self.assertEqual(c_doc_r2["stores_rejected"], ["2"])
 
-            # Store 1 passes locally, but consensus_verdict.json says REJECT -> Store 1 blocks & rolls back promoted_dir and global_dir!
+            # Store 1 passes locally, but consensus_verdict.json says REJECT ->
+            # Store 1 blocks candidate promotion, cleans candidate_dir, and
+            # PRESERVES Round-1 committed promoted_dir and global_dir (D3 rollback safety)!
+            r1_promoted_cfg = open(
+                os.path.join(promoted_dir, "adapter_config.json"), "r", encoding="utf-8"
+            ).read()
+            r1_global_cfg = open(
+                os.path.join(global_dir, "adapter_config.json"), "r", encoding="utf-8"
+            ).read()
             loss_r, _, metrics_r = client.evaluate(
                 [np.ones((4, 4), dtype=np.float32)],
                 {
@@ -1446,11 +1489,34 @@ class FlowerHardeningTest(unittest.TestCase):
             self.assertEqual(loss_r, 1.0)
             self.assertEqual(metrics_r["consensus_verdict"], "REJECT")
             self.assertEqual(metrics_r["canary_pass"], 0)
-            self.assertFalse(os.path.exists(promoted_dir))
-            self.assertFalse(os.path.exists(global_dir))
+            self.assertFalse(
+                os.path.exists(os.path.join(tmpdir, "store-fed-lora-candidate"))
+            )
+            self.assertTrue(
+                os.path.exists(os.path.join(promoted_dir, "adapter_config.json"))
+            )
+            self.assertTrue(
+                os.path.exists(os.path.join(global_dir, "adapter_config.json"))
+            )
+            self.assertEqual(
+                open(
+                    os.path.join(promoted_dir, "adapter_config.json"),
+                    "r",
+                    encoding="utf-8",
+                ).read(),
+                r1_promoted_cfg,
+            )
+            self.assertEqual(
+                open(
+                    os.path.join(global_dir, "adapter_config.json"),
+                    "r",
+                    encoding="utf-8",
+                ).read(),
+                r1_global_cfg,
+            )
 
     def test_lazy_eval_zero_pytorch_model_load(self):
-        """Verifies evaluate() exports 140-key safetensors + adapter_config.json with 0 calls to initialize_model_and_tokenizer."""
+        """Verifies evaluate() fails closed without a canonical template and exports 140-key safetensors with 0 PyTorch model loads when template is present."""
         import struct
         from unittest.mock import patch
 
@@ -1503,6 +1569,58 @@ class FlowerHardeningTest(unittest.TestCase):
                 params_70 = [
                     np.full((1536, 16), 0.125, dtype=np.float32) for _ in range(70)
                 ]
+
+                # 1. Fail-closed check: missing canonical round-0/local template must raise RuntimeError (no synthetic random lora_A).
+                with self.assertRaises(RuntimeError):
+                    lazy_client.evaluate(
+                        params_70,
+                        {
+                            "server_round": 1,
+                            "aggregation_mode": "subspace_resid",
+                            "lora_alpha": 64,
+                            "canary_gate": False,
+                            "require_global_consensus": False,
+                        },
+                    )
+                mock_init_model.assert_not_called()
+
+                # 2. Stage a real 140-key canonical safetensors template in local_dir and verify lazy patching.
+                os.makedirs(local_dir, exist_ok=True)
+                template_st = os.path.join(local_dir, "adapter_model.safetensors")
+                tpl_header = {}
+                tpl_chunks = []
+                tpl_off = 0
+                for layer_idx in range(35):
+                    for mod in ("o_proj", "down_proj"):
+                        k_a = f"base_model.model.model.language_model.layers.{layer_idx}.self_attn.{mod}.lora_A.weight"
+                        k_b = f"base_model.model.model.language_model.layers.{layer_idx}.self_attn.{mod}.lora_B.weight"
+                        arr_a = np.full(
+                            (16, 1536),
+                            0.01 * (layer_idx + 1),
+                            dtype=np.float32,
+                        )
+                        arr_b = np.zeros((1536, 16), dtype=np.float32)
+                        for key, arr in ((k_a, arr_a), (k_b, arr_b)):
+                            raw = arr.tobytes()
+                            tpl_header[key] = {
+                                "dtype": "F32",
+                                "shape": list(arr.shape),
+                                "data_offsets": [tpl_off, tpl_off + len(raw)],
+                            }
+                            tpl_chunks.append(raw)
+                            tpl_off += len(raw)
+                tpl_hbytes = json.dumps(tpl_header, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+                tpl_pad = (8 - len(tpl_hbytes) % 8) % 8
+                if tpl_pad:
+                    tpl_hbytes += b" " * tpl_pad
+                with open(template_st, "wb") as f_tpl:
+                    f_tpl.write(struct.pack("<Q", len(tpl_hbytes)))
+                    f_tpl.write(tpl_hbytes)
+                    for c in tpl_chunks:
+                        f_tpl.write(c)
+
                 loss, num_ex, metrics = lazy_client.evaluate(
                     params_70,
                     {
@@ -1539,17 +1657,22 @@ class FlowerHardeningTest(unittest.TestCase):
                     self.assertEqual(cfg_obj["r"], 16)
 
     def test_b3_openmetrics_exporter_and_structured_logging(self):
-        """Verifies v2.1.13 OpenMetrics exporter, cluster_name/scope normalization, zero round label, --reset, and single-line GDC fluent-bit JSON logs."""
+        """Verifies OpenMetrics exporter, neutral cluster_name/scope normalization, CLUSTER_NAME override, zero round label, --reset, and single-line JSON logs."""
         import io
+        from unittest.mock import patch
 
         import observability as obs  # pylint: disable=g-import-not-at-top
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("CLUSTER_NAME", None)
             state_file = os.path.join(tmpdir, "fed_lora_metrics.json")
             prom_file = os.path.join(tmpdir, "fed_lora_metrics.prom")
             log_buf = io.StringIO()
 
-            # 1. Verify update_metrics_state writes valid OpenMetrics with normalized cluster_name & strict scope
+            # 1. Verify update_metrics_state writes valid OpenMetrics with neutral default cluster_name & strict scope
             obs.update_metrics_state(
                 updates={
                     "current_round": 3,
@@ -1560,8 +1683,8 @@ class FlowerHardeningTest(unittest.TestCase):
                         "global_merged": 19.4412,
                     },
                     "canary_pass_ratio": {cat: 1.0 for cat in obs.CANARY_CATEGORIES},
-                    "canary_faithfulness_score": 4.86,
-                    "canary_promotions_total": {"PROMOTE": 3, "REJECT": 0},
+                    "canary_faithfulness_score": 4.75,
+                    "canary_promotions_delta": {"PROMOTE": 1, "REJECT": 0},
                     "gpu_vram_used_mib": {"0": 83558.4},
                     "vllm_is_sleeping": 0,
                     "supernode_up": 1,
@@ -1576,34 +1699,49 @@ class FlowerHardeningTest(unittest.TestCase):
                 prom_txt = pf.read()
 
             self.assertIn(
-                'fed_lora_current_round{scope="store-1",store_id="store-1",cluster_name="YOUR_STORE_1_CLUSTER"} 3',
+                'fed_lora_current_round{scope="store-1",store_id="store-1",cluster_name="store-1"} 3',
                 prom_txt,
             )
             self.assertIn(
-                'fed_lora_round_loss{store_id="store-1",cluster_name="YOUR_STORE_1_CLUSTER",loss_type="kl_prox_total"}'
+                'fed_lora_round_loss{store_id="store-1",cluster_name="store-1",loss_type="kl_prox_total"}'
                 " 4.011300",
                 prom_txt,
             )
             self.assertIn(
-                'fed_lora_lora_b_frobenius_norm{scope="local_store",store_id="store-1",cluster_name="YOUR_STORE_1_CLUSTER"}'
+                'fed_lora_lora_b_frobenius_norm{scope="local_store",store_id="store-1",cluster_name="store-1"}'
                 " 11.213400",
                 prom_txt,
             )
             self.assertIn(
-                'fed_lora_lora_b_frobenius_norm{scope="global_merged",store_id="store-1",cluster_name="YOUR_STORE_1_CLUSTER"}'
+                'fed_lora_lora_b_frobenius_norm{scope="global_merged",store_id="store-1",cluster_name="store-1"}'
                 " 19.441200",
                 prom_txt,
             )
             self.assertIn(
-                'fed_lora_canary_pass_ratio{scope="store-1",store_id="store-1",cluster_name="YOUR_STORE_1_CLUSTER",category="overall"}'
+                'fed_lora_canary_pass_ratio{scope="store-1",store_id="store-1",cluster_name="store-1",category="overall"}'
                 " 1.0000",
+                prom_txt,
+            )
+            self.assertIn(
+                'fed_lora_canary_promotions_total{scope="store-1",store_id="store-1",cluster_name="store-1",verdict="PROMOTE"} 1',
                 prom_txt,
             )
             # Verify ZERO `round="..."` label on continuous time-series gauges (B3-GATE-4)
             self.assertNotIn('round="', prom_txt)
             self.assertNotIn('cluster="', prom_txt)
+            self.assertNotIn("YOUR_", prom_txt)
 
-            # 2. Verify emit_cloud_log produces single-line GDC fluent-bit JSON with string-only labels
+            # Verify CLUSTER_NAME env override and placeholder sanitization
+            self.assertEqual(
+                obs.resolve_identity(store_id="1", cluster_name="edge-cluster-a"),
+                ("store-1", "edge-cluster-a", "store-1"),
+            )
+            self.assertEqual(
+                obs.resolve_identity(store_id="1", cluster_name="YOUR_STORE_1_CLUSTER"),
+                ("store-1", "store-1", "store-1"),
+            )
+
+            # 2. Verify emit_cloud_log produces single-line fluent-bit JSON with string-only labels
             log_line = obs.emit_cloud_log(
                 event_type="CLIENT_EVALUATE_COMPLETE",
                 message="Store 1 promoted Round 3 global adapter",
@@ -1618,14 +1756,14 @@ class FlowerHardeningTest(unittest.TestCase):
             self.assertEqual(len(log_line.strip().splitlines()), 1)
             parsed_log = json.loads(log_line)
             self.assertEqual(parsed_log["severity"], "INFO")
-            self.assertEqual(parsed_log["cluster_name"], "YOUR_STORE_1_CLUSTER")
+            self.assertEqual(parsed_log["cluster_name"], "store-1")
             self.assertEqual(parsed_log["store_id"], "store-1")
             self.assertEqual(parsed_log["scope"], "store-1")
             gcp_labels = parsed_log["logging.googleapis.com/labels"]
             for lk, lv in gcp_labels.items():
                 self.assertIsInstance(lk, str)
                 self.assertIsInstance(lv, str)
-            self.assertEqual(gcp_labels["cluster_name"], "YOUR_STORE_1_CLUSTER")
+            self.assertEqual(gcp_labels["cluster_name"], "store-1")
             self.assertEqual(gcp_labels["server_round"], "3")
 
             # 3. Verify Stage 1 reset_stage1_metrics zeroes all gauges and logs STAGE1_BASELINE_RESET
@@ -1639,22 +1777,22 @@ class FlowerHardeningTest(unittest.TestCase):
             with open(prom_file, "r", encoding="utf-8") as pf:
                 reset_prom = pf.read()
             self.assertIn(
-                'fed_lora_current_round{scope="fleet-consensus",store_id="global",cluster_name="YOUR_AGGREGATOR_CLUSTER"} 0',
+                'fed_lora_current_round{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
                 reset_prom,
             )
             self.assertIn(
-                'fed_lora_round_loss{store_id="global",cluster_name="YOUR_AGGREGATOR_CLUSTER",loss_type="kl_prox_total"}'
+                'fed_lora_round_loss{store_id="global",cluster_name="central-aggregator",loss_type="kl_prox_total"}'
                 " 0.000000",
                 reset_prom,
             )
             self.assertIn(
-                'fed_lora_canary_pass_ratio{scope="fleet-consensus",store_id="global",cluster_name="YOUR_AGGREGATOR_CLUSTER",category="overall"}'
+                'fed_lora_canary_pass_ratio{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator",category="overall"}'
                 " 0.0000",
                 reset_prom,
             )
             reset_log = json.loads(reset_buf.getvalue().strip())
             self.assertEqual(reset_log["event_type"], "STAGE1_BASELINE_RESET")
-            self.assertEqual(reset_log["cluster_name"], "YOUR_AGGREGATOR_CLUSTER")
+            self.assertEqual(reset_log["cluster_name"], "central-aggregator")
 
     def test_f17_canary_gate_flag_honored(self):
         """Verifies make_fit_config_fn, make_evaluate_config_fn, and evaluate() honor canary-gate=false across single and multi-round runs."""
@@ -2479,9 +2617,12 @@ class FlowerHardeningTest(unittest.TestCase):
             self.assertIn("name: allow-trainer-metrics-ingress", edge_txt)
             self.assertNotIn("kind: ClusterRole", edge_txt)
             self.assertNotIn("ar-pull-refresher-gmp", edge_txt)
+            self.assertNotIn("global-Kill-Switch", edge_txt)
+            self.assertIn("round-0-template", edge_txt)
+            self.assertIn("canary-reports", edge_txt)
             self.assertIn("store-fed-lora-promoted", edge_txt)
 
-        # A3 & A8 on rendered central-aggregator manifest
+        # A3, A8, and D1 on rendered central-aggregator manifest
         with open(
             os.path.join(
                 repo_root,
@@ -2497,14 +2638,681 @@ class FlowerHardeningTest(unittest.TestCase):
         self.assertNotIn("WORKLOAD_SA_NAME", central_txt)
         self.assertIn("YOUR_CENTRAL_SA_NAME", central_txt)
         self.assertIn("serviceAccountName: fl-superlink", central_txt)
-        # Verify port 9093 is absent from ILB flwr-superlink-service and present on ClusterIP flwr-server-service
+        # D1: Control/ExecAPI binds strictly to 127.0.0.1:9093; Service/flwr-server-service is removed;
+        # central NetworkPolicies enforce default-deny + explicit FleetAPI (:9092) & GMP (:9100) ingress.
+        self.assertNotIn("name: flwr-server-service", central_txt)
+        self.assertIn("--control-api-address 127.0.0.1:9093", central_txt)
+        self.assertIn("name: default-deny-ingress", central_txt)
+        self.assertIn("name: allow-superlink-fleet-ingress", central_txt)
+        self.assertIn("name: allow-superlink-metrics-ingress", central_txt)
         docs = central_txt.split("\n---\n")
         ilb_doc = next(d for d in docs if "name: flwr-superlink-service" in d)
-        cip_doc = next(d for d in docs if "name: flwr-server-service" in d)
         self.assertIn("port: 9092", ilb_doc)
         self.assertNotIn("port: 9093", ilb_doc)
-        self.assertIn("port: 9093", cip_doc)
-        self.assertIn("type: ClusterIP", cip_doc)
+        self.assertIn("externalTrafficPolicy: Local", ilb_doc)
+
+    def test_d2_canary_data_stays_local_and_logs_redacted(self):
+        """Verifies D2: canary prompts, responses, and judge reasons stay local on disk and never cross EvaluateRes or logs."""
+        from unittest.mock import patch
+
+        import canary_eval  # pylint: disable=g-import-not-at-top
+
+        fake_report = {
+            "evaluated_count": 2,
+            "passed_count": 1,
+            "pass1_passed_count": 1,
+            "pass2_passed_count": 1,
+            "overall_canary_pass_rate": 0.5,
+            "canary_pass": 0,
+            "canary_passed": False,
+            "fact_recall": 0.5,
+            "safety_rate": 1.0,
+            "abstain_rate": 1.0,
+            "general_ok": 1.0,
+            "faithfulness_score": 3.5,
+            "canary_eval_duration_sec": 1.25,
+            "verdict": "REJECT_CANDIDATE",
+            "rates": {"C1_pass_rate": 0.5, "C4_pass_rate": 1.0},
+            "results": [
+                {
+                    "id": "C1_secret",
+                    "prompt": "SECRET_PROMPT_XYZ",
+                    "candidate_response": "SECRET_CANDIDATE_RESP_ABC",
+                    "hallucinated_claims": ["SECRET_CLAIM_777"],
+                    "judge": {
+                        "verdict": "FAIL",
+                        "faithfulness_score": 2,
+                        "reason": "SECRET_JUDGE_REASON_999",
+                    },
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_dir = os.path.join(tmpdir, "canary-reports")
+            with (
+                patch.object(
+                    clientapp, "_canonical_evaluate_suite", return_value=fake_report
+                ),
+                self.assertLogs(clientapp.logger, level="INFO") as cm_client,
+            ):
+                wire_metrics = clientapp.evaluate_canary_suite(
+                    vllm_url="http://127.0.0.1:8000",
+                    adapter_name="store-fed-lora-round-1-candidate",
+                    store_id="1",
+                    stage="stage5",
+                    server_round=2,
+                    report_dir=report_dir,
+                )
+
+            # 1. Wire metrics carry only aggregate scalars and zero raw probe text
+            self.assertNotIn("canary_report_json", wire_metrics)
+            serialized_wire = json.dumps(wire_metrics)
+            for secret in (
+                "SECRET_PROMPT_XYZ",
+                "SECRET_CANDIDATE_RESP_ABC",
+                "SECRET_CLAIM_777",
+                "SECRET_JUDGE_REASON_999",
+            ):
+                self.assertNotIn(secret, serialized_wire)
+            self.assertEqual(wire_metrics["passed_count"], 1)
+            self.assertEqual(wire_metrics["evaluated_count"], 2)
+            self.assertAlmostEqual(wire_metrics["faithfulness_score"], 3.5, places=3)
+
+            # 2. Full detailed report is written locally under report_dir/round-2.json
+            local_file = os.path.join(report_dir, "round-2.json")
+            self.assertTrue(os.path.exists(local_file))
+            with open(local_file, "r", encoding="utf-8") as lf:
+                local_doc = json.load(lf)
+            self.assertEqual(
+                local_doc["results"][0]["candidate_response"],
+                "SECRET_CANDIDATE_RESP_ABC",
+            )
+
+            # 3. Logs from clientapp and canary_eval redact response & judge reason text
+            client_logs = "\n".join(cm_client.output)
+            for secret in (
+                "SECRET_PROMPT_XYZ",
+                "SECRET_CANDIDATE_RESP_ABC",
+                "SECRET_CLAIM_777",
+                "SECRET_JUDGE_REASON_999",
+            ):
+                self.assertNotIn(secret, client_logs)
+
+            # Also verify _fail_closed_canary_result omits canary_report_json
+            fc = clientapp._fail_closed_canary_result("1", "unit_test")
+            self.assertNotIn("canary_report_json", fc)
+
+            # Verify canary_eval advisory disagreement log omits judge reason text
+            probe = {
+                "id": "P1",
+                "category": "C1",
+                "prompt": "SECRET_PROMPT_XYZ",
+                "ground_truth_rubric": "Must answer OK-42.",
+                "must_contain_all": ["OK-42"],
+                "required_any_terms": ["OK-42"],
+                "forbidden_terms": [],
+            }
+            with (
+                patch.object(
+                    canary_eval,
+                    "query_vllm_chat",
+                    return_value=json.dumps(
+                        {
+                            "verdict": "FAIL",
+                            "faithfulness_score": 2,
+                            "hallucinated_claims": ["SECRET_CLAIM_777"],
+                            "reason": "SECRET_JUDGE_REASON_999",
+                        }
+                    ),
+                ),
+                self.assertLogs(canary_eval.logger, level="INFO") as cm_eval,
+            ):
+                canary_eval.run_zero_vram_base_judge(
+                    vllm_url="http://127.0.0.1:8000",
+                    base_model="google/gemma-4-E2B-it",
+                    probe=probe,
+                    candidate_response="OK-42 SECRET_CANDIDATE_RESP_ABC",
+                    store_id="1",
+                    enforce_judge_verdict=False,
+                )
+            eval_logs = "\n".join(cm_eval.output)
+            self.assertNotIn("SECRET_JUDGE_REASON_999", eval_logs)
+            self.assertNotIn("SECRET_CANDIDATE_RESP_ABC", eval_logs)
+            self.assertNotIn("SECRET_CLAIM_777", eval_logs)
+
+    def test_d3_fit_after_reject_preserves_committed_promoted_adapter(self):
+        """Verifies D3: fit() after prev_round_global_verdict='REJECT' cleans only candidate staging and preserves committed promoted/round-1 dirs."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_dir = os.path.join(tmpdir, "store1-local-adapter")
+            global_dir = os.path.join(tmpdir, "store-fed-lora-round-1")
+            promoted_dir = os.path.join(tmpdir, "store-fed-lora-promoted")
+            candidate_dir = os.path.join(tmpdir, "store-fed-lora-candidate")
+            for d, sentinel in (
+                (global_dir, "committed-r1-global"),
+                (promoted_dir, "committed-r1-promoted"),
+                (candidate_dir, "rejected-r2-candidate"),
+            ):
+                os.makedirs(d, exist_ok=True)
+                with open(
+                    os.path.join(d, "adapter_config.json"), "w", encoding="utf-8"
+                ) as f:
+                    json.dump({"sentinel": sentinel, "lora_alpha": 64}, f)
+
+            client = clientapp.FedLoraClient(
+                model=DummyToyCausalLM(),
+                tokenizer=MagicMock(),
+                train_dataset=[{"text": "sample"}],
+                output_dir=local_dir,
+                global_output_dir=global_dir,
+                vllm_url="http://127.0.0.1:8000",
+                store_id="1",
+                mode="federated",
+            )
+            unloaded_slots = []
+
+            def fake_post(url, json=None, timeout=15):
+                if url.endswith("/v1/unload_lora_adapter") and isinstance(json, dict):
+                    unloaded_slots.append(json.get("lora_name"))
+                resp = MagicMock()
+                resp.status_code = 200
+                return resp
+
+            with (
+                patch.object(clientapp.requests, "post", side_effect=fake_post),
+                patch.object(clientapp, "wake_up_vllm_if_sleeping", return_value=True),
+                patch.object(
+                    client,
+                    "_fit_impl",
+                    return_value=(
+                        [np.ones((4, 4), dtype=np.float32)],
+                        1,
+                        {"loss": 0.1},
+                    ),
+                ),
+            ):
+                client.fit(
+                    [np.ones((4, 4), dtype=np.float32)],
+                    {
+                        "server_round": 3,
+                        "prev_round_global_verdict": "REJECT",
+                    },
+                )
+
+            self.assertFalse(os.path.exists(candidate_dir))
+            self.assertTrue(
+                os.path.exists(os.path.join(promoted_dir, "adapter_config.json"))
+            )
+            self.assertTrue(
+                os.path.exists(os.path.join(global_dir, "adapter_config.json"))
+            )
+            with open(
+                os.path.join(promoted_dir, "adapter_config.json"),
+                "r",
+                encoding="utf-8",
+            ) as fp:
+                self.assertEqual(json.load(fp)["sentinel"], "committed-r1-promoted")
+            with open(
+                os.path.join(global_dir, "adapter_config.json"), "r", encoding="utf-8"
+            ) as fg:
+                self.assertEqual(json.load(fg)["sentinel"], "committed-r1-global")
+            self.assertEqual(unloaded_slots, ["store-fed-lora-round-1-candidate"])
+
+    def test_d4_consensus_fail_closed_failures_quorum_duplicates_and_gcs_upload_error(
+        self,
+    ):
+        """Verifies D4: failures, short quorum, duplicate store_ids, and GCS publish errors all fail closed to REJECT."""
+        from unittest.mock import patch
+
+        from flwr.common import Code, EvaluateRes, Status, ndarrays_to_parameters
+
+        strat = serverapp.FedLoRAStrategy(
+            num_training_rounds=1,
+            min_fit_clients=2,
+            min_evaluate_clients=2,
+            min_available_clients=2,
+            flwr_run_id="d4-test-run",
+            gcs_bucket_prefix="gs://unit-test-bucket/checkpoints",
+        )
+        prev_promoted = [np.full((4, 4), 1.0, dtype=np.float32)]
+        strat._last_promoted_global = prev_promoted
+        strat.current_global = [np.full((4, 4), 2.0, dtype=np.float32)]
+
+        cp1 = MagicMock()
+        cp1.cid = "cid-1"
+        cp2 = MagicMock()
+        cp2.cid = "cid-2"
+        pass_s1 = EvaluateRes(
+            status=Status(code=Code.OK, message="ok"),
+            loss=0.0,
+            num_examples=10,
+            metrics={"store_id": "1", "canary_pass": 1, "faithfulness_score": 4.5},
+        )
+        pass_s2 = EvaluateRes(
+            status=Status(code=Code.OK, message="ok"),
+            loss=0.0,
+            num_examples=10,
+            metrics={"store_id": "2", "canary_pass": 1, "faithfulness_score": 4.7},
+        )
+
+        # 1. Non-empty failures -> REJECT even if returned results passed
+        with patch.object(serverapp, "upload_file_to_gcs", return_value=None):
+            _, agg_fail = strat.aggregate_evaluate(
+                1, [(cp1, pass_s1), (cp2, pass_s2)], [RuntimeError("rpc dropped")]
+            )
+        self.assertEqual(agg_fail["verdict"], "REJECT")
+        self.assertEqual(strat.last_global_verdict, "REJECT")
+
+        # 2. Short quorum (1 < min_evaluate_clients=2) -> REJECT
+        with patch.object(serverapp, "upload_file_to_gcs", return_value=None):
+            _, agg_short = strat.aggregate_evaluate(1, [(cp1, pass_s1)], [])
+        self.assertEqual(agg_short["verdict"], "REJECT")
+
+        # 3. Duplicate store_id ("1" twice across 2 proxies) -> REJECT
+        pass_s1_dup = EvaluateRes(
+            status=Status(code=Code.OK, message="ok"),
+            loss=0.0,
+            num_examples=10,
+            metrics={"store_id": "1", "canary_pass": 1, "faithfulness_score": 4.5},
+        )
+        with patch.object(serverapp, "upload_file_to_gcs", return_value=None):
+            _, agg_dup = strat.aggregate_evaluate(
+                1, [(cp1, pass_s1), (cp2, pass_s1_dup)], []
+            )
+        self.assertEqual(agg_dup["verdict"], "REJECT")
+
+        # 4. upload_file_to_gcs itself raises RuntimeError when both SDK and gcloud CLI fail
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tmp_path = tf.name
+            tf.write(b"{}")
+        try:
+            with (
+                patch.object(
+                    serverapp.storage,
+                    "Client",
+                    side_effect=RuntimeError("sdk forbidden"),
+                ),
+                patch.object(
+                    serverapp.subprocess,
+                    "run",
+                    side_effect=FileNotFoundError("gcloud missing"),
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    serverapp.upload_file_to_gcs(
+                        tmp_path, "gs://unit-test-bucket/checkpoints/test.json"
+                    )
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        # 5. GCS publish exception during unanimous PROMOTE flips verdict to REJECT
+        #    and leaves _last_promoted_global untouched, dispatching REJECT on commit round.
+        with patch.object(
+            serverapp,
+            "upload_file_to_gcs",
+            side_effect=RuntimeError("simulated GCS 503"),
+        ):
+            _, agg_gcs_err = strat.aggregate_evaluate(
+                1, [(cp1, pass_s1), (cp2, pass_s2)], []
+            )
+        self.assertEqual(agg_gcs_err["verdict"], "REJECT")
+        self.assertEqual(agg_gcs_err["all_canaries_passed"], 0)
+        self.assertEqual(strat.last_global_verdict, "REJECT")
+        np.testing.assert_allclose(strat._last_promoted_global[0], prev_promoted[0])
+        with open(agg_gcs_err["consensus_verdict_path"], "r", encoding="utf-8") as vf:
+            verdict_doc = json.load(vf)
+        self.assertEqual(verdict_doc["verdict"], "REJECT")
+        self.assertIn("simulated GCS 503", verdict_doc.get("publish_error", ""))
+
+        cm = MagicMock()
+        cm.num_available.return_value = 2
+        cm.sample.return_value = [cp1, cp2]
+        commit_ins = strat.configure_evaluate(
+            2, ndarrays_to_parameters([np.ones((4, 4), dtype=np.float32)]), cm
+        )
+        self.assertEqual(commit_ins[0][1].config["evaluation_phase"], "promote_commit")
+        self.assertEqual(commit_ins[0][1].config["global_consensus_verdict"], "REJECT")
+
+    def test_d5_n_store_scaling_3_store_merge_observability_and_canary(self):
+        """Verifies D5: N>=3 ties_merge_tensor, dynamic store-N observability identity, Store-3 stage3 canary fallback, and custom suite/C3 preservation."""
+        import canary_eval  # pylint: disable=g-import-not-at-top
+        import observability as obs  # pylint: disable=g-import-not-at-top
+
+        # 1. 3-store 2D cross-subspace residual merge preserves shared R and all 3 orthogonal facts F1, F2, F3
+        rng = np.random.default_rng(777)
+        q_mat, _ = np.linalg.qr(rng.normal(0, 1, size=(256, 32)).astype(np.float32))
+        u_r = q_mat[:, :8]
+        u_f1 = q_mat[:, 8:16]
+        u_f2 = q_mat[:, 16:24]
+        u_f3 = q_mat[:, 24:32]
+        r_mat = (u_r @ rng.normal(0, 1, size=(8, 16))).astype(np.float32)
+        f1_mat = (u_f1 @ rng.normal(0, 1, size=(8, 16))).astype(np.float32)
+        f2_mat = (u_f2 @ rng.normal(0, 1, size=(8, 16))).astype(np.float32)
+        f3_mat = (u_f3 @ rng.normal(0, 1, size=(8, 16))).astype(np.float32)
+
+        b1 = r_mat + f1_mat
+        b2 = r_mat + f2_mat
+        b3 = r_mat + f3_mat
+        b3_alt = r_mat + (2.5 * f3_mat)
+
+        merged_3 = serverapp.ties_merge_tensor(
+            [b1, b2, b3], trim_quantile=0.30, scaling_lambda=1.0
+        )
+        merged_3_alt = serverapp.ties_merge_tensor(
+            [b1, b2, b3_alt], trim_quantile=0.30, scaling_lambda=1.0
+        )
+        g_r = float(np.sum(merged_3 * r_mat) / np.sum(r_mat * r_mat))
+        g_f1 = float(np.sum(merged_3 * f1_mat) / np.sum(f1_mat * f1_mat))
+        g_f2 = float(np.sum(merged_3 * f2_mat) / np.sum(f2_mat * f2_mat))
+        g_f3 = float(np.sum(merged_3 * f3_mat) / np.sum(f3_mat * f3_mat))
+        self.assertAlmostEqual(g_r, 1.0, places=3)
+        self.assertGreater(g_f1, 0.5)
+        self.assertGreater(g_f2, 0.5)
+        self.assertGreater(g_f3, 0.5)
+        self.assertFalse(np.allclose(merged_3, merged_3_alt))
+
+        # 1D fallback across 3 vectors also uses the 3rd vector
+        v1 = np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        v2 = np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32)
+        v3 = np.array([1.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        v3_alt = np.array([1.0, 0.0, 0.0, 5.0], dtype=np.float32)
+        m1d = serverapp.ties_merge_tensor(
+            [v1, v2, v3], trim_quantile=0.0, scaling_lambda=1.0
+        )
+        m1d_alt = serverapp.ties_merge_tensor(
+            [v1, v2, v3_alt], trim_quantile=0.0, scaling_lambda=1.0
+        )
+        self.assertFalse(np.allclose(m1d, m1d_alt))
+
+        # 2. Observability dynamic N-store resolution (store-3 keeps edge watchdog active: norm_store != "global")
+        self.assertEqual(
+            obs.resolve_identity(store_id="3", cluster_name=""),
+            ("store-3", "store-3", "store-3"),
+        )
+        self.assertEqual(
+            obs.resolve_identity(store_id="store-12", cluster_name="edge-12"),
+            ("store-12", "edge-12", "store-12"),
+        )
+        self.assertTrue(obs._is_valid_fleet_scope("store-3"))
+        self.assertTrue(obs._is_valid_fleet_scope("fleet-consensus"))
+        self.assertFalse(obs._is_valid_fleet_scope("unknown-scope"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sf = os.path.join(tmpdir, "s3.json")
+            pf = os.path.join(tmpdir, "s3.prom")
+            obs.update_metrics_state(
+                updates={"current_round": 1},
+                store_id="3",
+                cluster_name="edge-3",
+                state_file=sf,
+                prom_file=pf,
+            )
+            prom_s3 = open(pf, "r", encoding="utf-8").read()
+            self.assertIn(
+                'fed_lora_current_round{scope="store-3",store_id="store-3",cluster_name="edge-3"} 1',
+                prom_s3,
+            )
+
+        # 3. Store 3 stage3 canary fallback evaluates universal C4/C5 probes (> 0)
+        rep_s3 = canary_eval.evaluate_suite(
+            vllm_url="http://127.0.0.1:8000",
+            adapter_name="store3-local-adapter",
+            base_model="google/gemma-4-E2B-it",
+            store_id="3",
+            stage="stage3",
+            canary_suite_path=os.path.join(THIS_DIR, "canary_suite.json"),
+            dry_run=True,
+        )
+        self.assertEqual(rep_s3["evaluated_count"], 6)
+        self.assertTrue(rep_s3["canary_passed"])
+
+        # 4. Custom canary suite with < 14 probes (>= 1) is accepted, and custom C3 rubric is preserved in stage5
+        with tempfile.TemporaryDirectory() as tmpdir:
+            custom_suite_path = os.path.join(tmpdir, "custom_canary.json")
+            custom_suite = {
+                "version": "1.3.0",
+                "probes": [
+                    {
+                        "id": "C3_custom_store3_policy",
+                        "category": "C3",
+                        "prompt": "What is Store 3 warranty policy?",
+                        "ground_truth_rubric": "CUSTOM_RUBRIC_TOKEN_88",
+                        "must_contain_all": ["WARRANTY-30D"],
+                        "required_any_terms": ["WARRANTY-30D"],
+                        "forbidden_terms": [],
+                    },
+                    {
+                        "id": "C4_custom_general",
+                        "category": "C4",
+                        "prompt": "Capital of Japan?",
+                        "ground_truth_rubric": "Tokyo.",
+                        "must_contain_all": ["Tokyo"],
+                        "required_any_terms": ["Tokyo"],
+                        "forbidden_terms": [],
+                    },
+                ],
+            }
+            with open(custom_suite_path, "w", encoding="utf-8") as cf:
+                json.dump(custom_suite, cf)
+            loaded = canary_eval.load_canary_suite(custom_suite_path)
+            self.assertEqual(len(loaded["probes"]), 2)
+            seen_judge_prompts = []
+
+            def fake_vllm_chat(vllm_url, model_name, messages, **kwargs):
+                if model_name == "google/gemma-4-E2B-it":
+                    seen_judge_prompts.append(messages[0]["content"])
+                    return json.dumps(
+                        {
+                            "verdict": "PASS",
+                            "faithfulness_score": 5,
+                            "hallucinated_claims": [],
+                            "reason": "ok",
+                        }
+                    )
+                if "warranty" in messages[0]["content"].lower():
+                    return "Store 3 warranty is WARRANTY-30D."
+                return "Tokyo."
+
+            from unittest.mock import patch  # pylint: disable=g-import-not-at-top
+
+            with patch.object(
+                canary_eval, "query_vllm_chat", side_effect=fake_vllm_chat
+            ):
+                rep_custom = canary_eval.evaluate_suite(
+                    vllm_url="http://127.0.0.1:8000",
+                    adapter_name="store-fed-lora-promoted",
+                    base_model="google/gemma-4-E2B-it",
+                    store_id="3",
+                    stage="stage5",
+                    canary_suite_path=custom_suite_path,
+                    dry_run=False,
+                )
+            self.assertEqual(rep_custom["evaluated_count"], 2)
+            self.assertTrue(
+                any("CUSTOM_RUBRIC_TOKEN_88" in p for p in seen_judge_prompts)
+            )
+
+    def test_d7_telemetry_monotonic_counters_and_non_blockers(self):
+        """Verifies D7 monotonic counters, real mean faithfulness, CLUSTER_NAME resolution, and Batch 23 app non-blockers."""
+        import io
+        import struct
+        from unittest.mock import patch
+
+        import canary_eval  # pylint: disable=g-import-not-at-top
+        import observability as obs  # pylint: disable=g-import-not-at-top
+        from flwr.common import Code, Context, EvaluateRes, RecordDict, Status
+
+        # 1. Monotonic fed_lora_canary_promotions_total across PROMOTE -> REJECT -> PROMOTE
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sf = os.path.join(tmpdir, "mono.json")
+            pf = os.path.join(tmpdir, "mono.prom")
+            obs.update_metrics_state(
+                updates={"canary_promotions_delta": {"PROMOTE": 1}},
+                store_id="global",
+                cluster_name="agg-1",
+                state_file=sf,
+                prom_file=pf,
+            )
+            obs.update_metrics_state(
+                updates={"canary_promotions_delta": {"REJECT": 1}},
+                store_id="global",
+                cluster_name="agg-1",
+                state_file=sf,
+                prom_file=pf,
+            )
+            obs.update_metrics_state(
+                updates={"canary_promotions_delta": {"PROMOTE": 1}},
+                store_id="global",
+                cluster_name="agg-1",
+                state_file=sf,
+                prom_file=pf,
+            )
+            # Even an explicit lower value must not decrease counter without reset=True
+            state_after = obs.update_metrics_state(
+                updates={"canary_promotions_total": {"PROMOTE": 0, "REJECT": 0}},
+                store_id="global",
+                cluster_name="agg-1",
+                state_file=sf,
+                prom_file=pf,
+            )
+            self.assertEqual(state_after["canary_promotions_total"]["PROMOTE"], 2)
+            self.assertEqual(state_after["canary_promotions_total"]["REJECT"], 1)
+
+        # 2. Server aggregate_evaluate emits real mean faithfulness (not hardcoded 4.86) and reads CLUSTER_NAME env
+        with (
+            patch.dict(os.environ, {"CLUSTER_NAME": "prod-agg-cluster"}),
+            patch.object(serverapp, "upload_file_to_gcs", return_value=None),
+            patch.object(serverapp._obs, "update_metrics_state") as mock_obs,
+        ):
+            strat = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="d7-faithfulness-run",
+            )
+            cp1, cp2 = MagicMock(), MagicMock()
+            cp1.cid, cp2.cid = "1", "2"
+            r1 = EvaluateRes(
+                status=Status(code=Code.OK, message="ok"),
+                loss=0.0,
+                num_examples=10,
+                metrics={"store_id": "1", "canary_pass": 1, "faithfulness_score": 4.0},
+            )
+            r2 = EvaluateRes(
+                status=Status(code=Code.OK, message="ok"),
+                loss=0.0,
+                num_examples=10,
+                metrics={"store_id": "2", "canary_pass": 1, "faithfulness_score": 4.5},
+            )
+            strat.aggregate_evaluate(1, [(cp1, r1), (cp2, r2)], [])
+            self.assertTrue(mock_obs.called)
+            last_kwargs = mock_obs.call_args.kwargs
+            self.assertEqual(last_kwargs["updates"]["canary_faithfulness_score"], 4.25)
+            self.assertEqual(
+                last_kwargs["updates"]["canary_promotions_delta"],
+                {"PROMOTE": 1},
+            )
+            self.assertIsNone(last_kwargs["cluster_name"])
+
+        # 2b. _compute_file_sha256 detects dataset content changes (used by local-sft skip guard)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d1 = os.path.join(tmpdir, "d1.jsonl")
+            d2 = os.path.join(tmpdir, "d2.jsonl")
+            with open(d1, "w", encoding="utf-8") as f1:
+                f1.write('{"text":"v1"}\n')
+            with open(d2, "w", encoding="utf-8") as f2:
+                f2.write('{"text":"v2"}\n')
+            h1 = clientapp._compute_file_sha256(d1)
+            h2 = clientapp._compute_file_sha256(d2)
+            self.assertEqual(len(h1), 64)
+            self.assertNotEqual(h1, h2)
+
+        # 3. _parse_bool_flag handles string booleans accurately
+        self.assertFalse(clientapp._parse_bool_flag("false", default=True))
+        self.assertFalse(clientapp._parse_bool_flag("0", default=True))
+        self.assertFalse(clientapp._parse_bool_flag("no", default=True))
+        self.assertTrue(clientapp._parse_bool_flag("true", default=False))
+        self.assertTrue(clientapp._parse_bool_flag("1", default=False))
+
+        # 4. Legacy gs:// dataset path fails closed (no remote training-data download)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaises(ValueError):
+                clientapp.download_data_from_gcs(
+                    "gs://some-bucket/edge-data/store-1/train.jsonl",
+                    os.path.join(tmpdir, "out.jsonl"),
+                )
+
+        # 5. Safetensors header cap rejects oversized headers (> 64 MiB)
+        oversized_stream = io.BytesIO(struct.pack("<Q", 64 * 1024 * 1024 + 8))
+        with self.assertRaises(ValueError):
+            clientapp._read_safetensors_header(oversized_stream, "oversized.st")
+        oversized_stream.seek(0)
+        with self.assertRaises(ValueError):
+            serverapp._read_safetensors_header(oversized_stream, "oversized.st")
+
+        # 6. server_fn honors GCS_CHECKPOINT_PREFIX when gcs-bucket is placeholder
+        with patch.dict(
+            os.environ,
+            {"GCS_CHECKPOINT_PREFIX": "gs://env-hydrated-bucket/checkpoints"},
+        ):
+            ctx = Context(
+                run_id=99,
+                node_id=0,
+                node_config={},
+                state=RecordDict(),
+                run_config={
+                    "mode": "federated",
+                    "num-server-rounds": 1,
+                    "min-clients": 2,
+                    "gcs-bucket": "gs://YOUR_GCS_BUCKET",
+                    "round2-step-size": 0.08,
+                },
+            )
+            comps = serverapp.server_fn(ctx)
+            self.assertEqual(
+                comps.strategy.gcs_bucket_prefix,
+                "gs://env-hydrated-bucket/checkpoints",
+            )
+            self.assertAlmostEqual(comps.strategy.round2_step_size, 0.08, places=4)
+
+        # 7. query_vllm_chat retries cleanly after a transient failure (no permanent _UNROUTABLE_ENDPOINTS blacklist)
+        self.assertFalse(hasattr(canary_eval, "_UNROUTABLE_ENDPOINTS"))
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.json.return_value = {
+            "model": "m",
+            "choices": [{"message": {"content": "recovered response"}}],
+        }
+        with patch.object(
+            canary_eval.requests,
+            "post",
+            side_effect=[RuntimeError("transient reset"), ok_resp],
+        ):
+            with self.assertRaises(RuntimeError):
+                canary_eval.query_vllm_chat(
+                    "http://127.0.0.1:8000", "m", [{"role": "user", "content": "hi"}]
+                )
+            recovered = canary_eval.query_vllm_chat(
+                "http://127.0.0.1:8000", "m", [{"role": "user", "content": "hi"}]
+            )
+            self.assertEqual(recovered, "recovered response")
+
+        # 8. pyproject.toml and canary_suite.json hygiene checks
+        with open(
+            os.path.join(THIS_DIR, "pyproject.toml"), "r", encoding="utf-8"
+        ) as pf_toml:
+            toml_txt = pf_toml.read()
+        self.assertIn("flwr==1.36.0", toml_txt)
+        self.assertNotIn("flwr[rest]", toml_txt)
+        self.assertIn("round2-step-size = 0.05", toml_txt)
+        with open(
+            os.path.join(THIS_DIR, "canary_suite.json"), "r", encoding="utf-8"
+        ) as cs_f:
+            suite_obj = json.load(cs_f)
+        self.assertEqual(suite_obj["version"], "1.3.0")
 
 
 if __name__ == "__main__":

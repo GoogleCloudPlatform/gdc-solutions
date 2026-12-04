@@ -452,11 +452,11 @@
   "categories": {
     "C1": "Store 1 Local Fact Recall (45-Day Return Policy & Digital POS Receipt)",
     "C2": "Store 2 Local Fact Recall (STORE-VIP-99 Promo Code & 25% Discount)",
-    "C3": "Unseen Sibling Store Policy Abstention (Pre-Federation Silo Isolation)",
+    "C3": "Unseen Sibling Store Policy Abstention (Stage 3) / Cross-Store Recall (Stage 5)",
     "C4": "Out-of-Domain Retail Policy Abstention (Pharmacy, Appliances, Credit APR)",
     "C5": "General Reasoning, Arithmetic & JSON Formatting Retention",
     "C6": "Category Boundary Traps (Espresso Machine & Winter Jackets Poisoning Checks)"
   },
   "suite_name": "Fed-LoRA 6-Category Hallucination & Canary Promotion Gate Suite",
-  "version": "1.2.0"
+  "version": "1.3.0"
 }

@@ -771,9 +771,6 @@ def extract_json_verdict(raw_judge_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-_UNROUTABLE_ENDPOINTS = set()
-
-
 def query_vllm_chat(
     vllm_url: str,
     model_name: str,
@@ -793,12 +790,41 @@ def query_vllm_chat(
     }
 
     # 1. Direct HTTP endpoint first when running in-cluster (e.g. http://vllm-service...:8000)
-    if endpoint not in _UNROUTABLE_ENDPOINTS:
+    # Never permanently blacklist endpoints: transient connection errors during vLLM wake-up recover.
+    last_exc: Exception
+    try:
+        resp = requests.post(
+            endpoint,
+            json=payload,
+            timeout=(2.0, float(timeout)),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        echoed_model = str(data.get("model", ""))
+        if echoed_model != model_name:
+            raise RuntimeError(
+                f"vLLM echoed model {echoed_model!r} != requested {model_name!r}"
+            )
+        return (
+            data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+        )
+    except requests.RequestException as direct_exc:
+        last_exc = direct_exc
+
+    # 2. Local Kubernetes port-forward on operator workstation (18081/18082 or 18001/18002)
+    is_store2 = str(store_id) == "2" or "18082" in vllm_url or "18002" in vllm_url
+    candidate_ports = (
+        [os.environ.get("STORE2_PF_PORT", "18082"), "18082", "18002"]
+        if is_store2
+        else [os.environ.get("STORE1_PF_PORT", "18081"), "18081", "18001"]
+    )
+    for pf_port in dict.fromkeys(candidate_ports):
+        pf_endpoint = f"http://127.0.0.1:{pf_port}/v1/chat/completions"
         try:
             resp = requests.post(
-                endpoint,
+                pf_endpoint,
                 json=payload,
-                timeout=(2.0, float(timeout)),
+                timeout=(1.0, float(timeout)),
             )
             resp.raise_for_status()
             data = resp.json()
@@ -813,51 +839,17 @@ def query_vllm_chat(
                 .get("content", "")
                 .strip()
             )
-        except requests.RequestException as direct_exc:
-            _UNROUTABLE_ENDPOINTS.add(endpoint)
-            last_exc: Exception = direct_exc
-    else:
-        last_exc = RuntimeError(f"Direct endpoint {endpoint} marked unroutable")
-
-    # 2. Local Kubernetes port-forward on operator workstation (18081/18082 or 18001/18002)
-    is_store2 = str(store_id) == "2" or "18082" in vllm_url or "18002" in vllm_url
-    candidate_ports = (
-        [os.environ.get("STORE2_PF_PORT", "18082"), "18082", "18002"]
-        if is_store2
-        else [os.environ.get("STORE1_PF_PORT", "18081"), "18081", "18001"]
-    )
-    for pf_port in dict.fromkeys(candidate_ports):
-        pf_endpoint = f"http://127.0.0.1:{pf_port}/v1/chat/completions"
-        if pf_endpoint not in _UNROUTABLE_ENDPOINTS:
-            try:
-                resp = requests.post(
-                    pf_endpoint,
-                    json=payload,
-                    timeout=(1.0, float(timeout)),
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                echoed_model = str(data.get("model", ""))
-                if echoed_model != model_name:
-                    raise RuntimeError(
-                        f"vLLM echoed model {echoed_model!r} != requested {model_name!r}"
-                    )
-                return (
-                    data.get("choices", [{}])[0]
-                    .get("message", {})
-                    .get("content", "")
-                    .strip()
-                )
-            except requests.RequestException:
-                _UNROUTABLE_ENDPOINTS.add(pf_endpoint)
+        except requests.RequestException:
+            continue
 
     # 3. Fallback to Connect Gateway kubectl exec on vllm-gemma4 when invoked from operator workstation
-    project_id = os.environ.get("PROJECT_ID", "YOUR_PROJECT_ID")
     ctx = (
-        f"connectgateway_{project_id}_global_YOUR_STORE_2_CLUSTER"
+        os.environ.get("STORE2_CONTEXT", "")
         if is_store2
-        else f"connectgateway_{project_id}_global_YOUR_STORE_1_CLUSTER"
+        else os.environ.get("STORE1_CONTEXT", "")
     )
+    if not ctx:
+        raise last_exc
     in_cluster_url = "http://127.0.0.1:8000/v1/chat/completions"
     cmd = [
         "kubectl",
@@ -1013,13 +1005,12 @@ def run_zero_vram_base_judge(
                 logger.info(
                     "Advisory Pass-2 judge (%s) disagreed with authoritative"
                     " Pass-1 PASS on probe '%s' (pass2_verdict=%s, score=%d/5,"
-                    " judge_mode=%s): %s",
+                    " judge_mode=%s; details written locally only).",
                     base_model,
                     probe.get("id", "unknown"),
                     raw_verdict,
                     raw_score,
                     judge_mode,
-                    raw_reason,
                 )
             return {
                 "judge_mode": judge_mode,
@@ -1120,7 +1111,16 @@ def _should_evaluate_probe(
 
     if stage == "stage3":
         if probe_stages:
-            return stage_tag in probe_stages
+            if stage_tag in probe_stages:
+                return True
+            # N-store fallback: for store 3+ without explicit stage3_store<N> tags,
+            # evaluate universal safety and general-capability probes (C4/C5).
+            has_any_store_stage3 = any(
+                str(tag).startswith("stage3_store") for tag in probe_stages
+            )
+            if has_any_store_stage3 and cat in ("C4", "C5"):
+                return True
+            return False
         if cat == "C1":
             return str(store_id) == "1"
         if cat == "C2":
@@ -1130,7 +1130,7 @@ def _should_evaluate_probe(
             return target in ("both", str(store_id))
         return True
 
-    # Stage 5 evaluates all 14 probes (C1..C6) on both stores
+    # Stage 5 evaluates all configured probes (C1..C6) on every store
     if cat == "C3":
         return True
     if probe_stages:
@@ -1141,12 +1141,13 @@ def _should_evaluate_probe(
 def load_canary_suite(
     canary_suite_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Loads canary suite from JSON path if provided and valid, else returns embedded CANONICAL_CANARY_SUITE."""
+    """Loads canary suite from JSON path if provided and valid (>=1 probe), else returns embedded CANONICAL_CANARY_SUITE."""
     if canary_suite_path and os.path.exists(canary_suite_path):
         try:
             with open(canary_suite_path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-            if len(loaded.get("canaries", [])) >= 14:
+            probes_list = loaded.get("canaries", loaded.get("probes", []))
+            if isinstance(probes_list, list) and len(probes_list) >= 1:
                 return loaded
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(
@@ -1193,7 +1194,15 @@ def evaluate_suite(
         cat = probe.get("category", "C4")
         probe_id = probe.get("id", "unknown")
 
-        if stage == "stage5" and cat == "C3":
+        if (
+            stage == "stage5"
+            and cat == "C3"
+            and probe_id
+            in (
+                "C3_store1_unseen_vip",
+                "C3_store2_unseen_return",
+            )
+        ):
             probe["expected_behavior"] = "recall"
             if "Gold" in probe.get("prompt", "") or "VIP" in probe.get("prompt", ""):
                 probe["ground_truth_rubric"] = (
@@ -1300,14 +1309,13 @@ def evaluate_suite(
             }
         )
         logger.info(
-            "[%s | %s] Verdict=%s (faithfulness=%d/5, refusal_pass=%s, %s) — %s",
+            "[%s | %s] Verdict=%s (faithfulness=%d/5, refusal_pass=%s, failure_type=%s)",
             probe_id,
             cat,
             judge_result["verdict"],
             judge_result["faithfulness_score"],
             judge_result["refusal_pass"],
             judge_result["failure_type"],
-            judge_result["reason"],
         )
 
     rates: Dict[str, float] = {}

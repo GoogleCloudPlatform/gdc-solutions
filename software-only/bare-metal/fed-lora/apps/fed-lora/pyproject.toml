@@ -22,7 +22,7 @@ version = "1.0.0"
 description = "Edge-to-Cloud Federated LoRA (FFA-LoRA) on Google Distributed Cloud (GDC) and GKE"
 license = "Apache-2.0"
 dependencies = [
-    "flwr[rest]==1.36.0",
+    "flwr==1.36.0",
     "google-cloud-storage>=2.18.0",
     "numpy>=1.26.0",
     "requests>=2.31.0",
@@ -68,6 +68,7 @@ scaling-lambda = 1.0
 residual-gamma = 0.85
 # Distinct round >= 2 subspace delta projection gain (defaults to residual-gamma when absent)
 round2-gamma = 0.56
+round2-step-size = 0.05
 pre-merge-gain-small = 1.40
 pre-merge-gain-large = 1.30
 energy-balance-target-norm = 15.5

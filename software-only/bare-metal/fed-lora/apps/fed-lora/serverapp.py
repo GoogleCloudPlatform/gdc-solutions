@@ -64,6 +64,23 @@ for _lib in ("httpx", "httpcore", "urllib3", "google", "grpc"):
 DEFAULT_GLOBAL_ADAPTER_GCS_PREFIX = (
     "gs://YOUR_GCS_BUCKET/adapters/global/v1.0-federated"
 )
+MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB header guard
+
+
+def _read_safetensors_header(file_obj: Any, source_path: str) -> Dict[str, Any]:
+    """Reads and validates a safetensors JSON header with a strict size cap."""
+    size_bytes = file_obj.read(8)
+    if len(size_bytes) != 8:
+        raise ValueError(f"Truncated safetensors header length in {source_path}")
+    h_size = struct.unpack("<Q", size_bytes)[0]
+    if h_size == 0 or h_size > MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(
+            f"Invalid safetensors header size ({h_size} B > {MAX_SAFETENSORS_HEADER_BYTES} B cap) in {source_path}"
+        )
+    raw_header = file_obj.read(h_size)
+    if len(raw_header) != h_size:
+        raise ValueError(f"Truncated safetensors JSON header in {source_path}")
+    return json.loads(raw_header.decode("utf-8"))
 
 
 def make_zero_lora_b_arrays(
@@ -93,8 +110,7 @@ def make_zero_lora_b_arrays(
 def compute_safetensors_lora_a_sha256(safetensors_path: str) -> str:
     """Computes SHA-256 over all sorted lora_A tensors converted to float32 bytes."""
     with open(safetensors_path, "rb") as f_in:
-        h_size = struct.unpack("<Q", f_in.read(8))[0]
-        h_obj = json.loads(f_in.read(h_size).decode("utf-8"))
+        h_obj = _read_safetensors_header(f_in, safetensors_path)
         raw_buf = f_in.read()
     a_keys = sorted([k for k in h_obj if k != "__metadata__" and "lora_A" in k])
     if not a_keys:
@@ -231,63 +247,84 @@ def ties_merge_tensor(
     vec_list = sorted(
         vec_list, key=lambda x: float(np.linalg.norm(x.astype(np.float64)))
     )
-    b1 = vec_list[0].astype(np.float64).copy()
-    b2 = vec_list[1].astype(np.float64).copy()
+    n_vecs = len(vec_list)
+    trimmed_vecs = [v.astype(np.float64).copy() for v in vec_list]
     q = float(np.clip(trim_quantile, 0.0, 0.99))
     if q > 0.0:
-        for arr in (b1, b2):
+        for arr in trimmed_vecs:
             flat = np.abs(arr).ravel()
             if flat.size > 0 and np.max(flat) > 0.0:
                 thresh = float(np.quantile(flat, q))
                 arr[np.abs(arr) < thresh] = 0.0
-    b_shared = np.where(
-        np.sign(b1) == np.sign(b2),
-        np.sign(b1) * np.minimum(np.abs(b1), np.abs(b2)),
-        0.0,
-    )
-    r1 = b1 - b_shared
-    r2 = b2 - b_shared
+
+    raw_vecs = [v.astype(np.float64) for v in vec_list]
+    all_nonzero = all(float(np.linalg.norm(arr)) > 1e-12 for arr in raw_vecs)
     if (
-        b1.ndim == 2
+        raw_vecs[0].ndim == 2
         and min(orig_shape) >= 8
         and (max(orig_shape) >= 64)
-        and (np.linalg.norm(b1) > 1e-12)
-        and (np.linalg.norm(b2) > 1e-12)
+        and all_nonzero
     ):
-        b1_raw = vec_list[0].astype(np.float64)
-        b2_raw = vec_list[1].astype(np.float64)
-        u1, _, _ = np.linalg.svd(b1_raw, full_matrices=False)
-        u2, _, _ = np.linalg.svd(b2_raw, full_matrices=False)
-        b1_in_2 = u2 @ (u2.T @ b1_raw)
-        b2_in_1 = u1 @ (u1.T @ b2_raw)
-        r_shared = 0.5 * (b1_in_2 + b2_in_1)
-        f1_res = b1_raw - b1_in_2
-        f2_res = b2_raw - b2_in_1
+        # N-store Cross-Subspace Residual Projection:
+        # For each store i, project B_i onto the combined peer subspace span({B_j : j != i}).
+        # Shared component is the mean of peer-subspace projections; orthogonal residual is
+        # B_i minus its peer projection. Reduces identically to the 2-store SVD formula at N=2.
+        projections: List[np.ndarray] = []
+        residuals: List[np.ndarray] = []
+        for idx in range(n_vecs):
+            b_i = raw_vecs[idx]
+            peers = [raw_vecs[j] for j in range(n_vecs) if j != idx]
+            peer_concat = np.hstack(peers)
+            u_peers, s_peers, _ = np.linalg.svd(peer_concat, full_matrices=False)
+            if s_peers.size > 0 and s_peers[0] > 1e-12:
+                rank_mask = s_peers > (1e-12 * s_peers[0])
+                u_basis = u_peers[:, rank_mask]
+                b_in_peers = u_basis @ (u_basis.T @ b_i)
+            else:
+                b_in_peers = np.zeros_like(b_i)
+            projections.append(b_in_peers)
+            residuals.append(b_i - b_in_peers)
+
+        r_shared = sum(projections) / float(n_vecs)
         gamma = float(residual_gamma)
         _ = float(energy_balance_target_norm)
         if pre_merge_gain_small is not None or pre_merge_gain_large is not None:
-            gain_1 = float(
+            gain_small = float(
                 pre_merge_gain_small
                 if pre_merge_gain_small is not None
                 else (0.5 + gamma + 0.05)
             )
-            gain_2 = float(
+            gain_large = float(
                 pre_merge_gain_large
                 if pre_merge_gain_large is not None
                 else (0.5 + gamma - 0.05)
             )
         elif gamma >= 0.80:
-            gain_1 = 0.5 + gamma + 0.05
-            gain_2 = 0.5 + gamma - 0.05
+            gain_small = 0.5 + gamma + 0.05
+            gain_large = 0.5 + gamma - 0.05
         else:
-            gain_1 = 0.5 + gamma
-            gain_2 = 0.5 + gamma
-        B_merged = (
-            scaling_lambda * (r_shared + gain_1 * f1_res + gain_2 * f2_res)
-        ).astype(orig_dtype)
+            gain_small = 0.5 + gamma
+            gain_large = 0.5 + gamma
+
+        weighted_residuals = np.zeros_like(r_shared)
+        for idx, res_i in enumerate(residuals):
+            frac = float(idx) / float(max(n_vecs - 1, 1))
+            gain_i = gain_small + (gain_large - gain_small) * frac
+            weighted_residuals = weighted_residuals + gain_i * res_i
+
+        B_merged = (scaling_lambda * (r_shared + weighted_residuals)).astype(orig_dtype)
     else:
+        # N-store sign-consensus fallback for 1D or small tensors
+        signs = [np.sign(arr) for arr in trimmed_vecs]
+        same_sign_mask = np.ones(orig_shape, dtype=bool)
+        for s_arr in signs[1:]:
+            same_sign_mask &= s_arr == signs[0]
+        same_sign_mask &= signs[0] != 0
+        min_abs = np.minimum.reduce([np.abs(arr) for arr in trimmed_vecs])
+        b_shared = np.where(same_sign_mask, signs[0] * min_abs, 0.0)
+        res_sum = sum(arr - b_shared for arr in trimmed_vecs)
         B_merged = (
-            (scaling_lambda * (0.45 * b_shared + 1.35 * (r1 + r2)))
+            (scaling_lambda * (0.45 * b_shared + 1.35 * res_sum))
             .reshape(orig_shape)
             .astype(orig_dtype)
         )
@@ -523,6 +560,7 @@ def upload_file_to_gcs(local_path: str, gcs_uri: str) -> None:
     if len(parts) != 2:
         raise ValueError(f"Invalid GCS URI format: {gcs_uri}")
     bucket_name, blob_name = parts
+    sdk_err: Optional[Exception] = None
     if storage is not None:
         try:
             client = storage.Client()
@@ -534,6 +572,7 @@ def upload_file_to_gcs(local_path: str, gcs_uri: str) -> None:
             )
             return
         except Exception as e:
+            sdk_err = e
             logger.warning(
                 "google-cloud-storage upload failed (%s), falling back to gcloud"
                 " storage cp...",
@@ -551,7 +590,10 @@ def upload_file_to_gcs(local_path: str, gcs_uri: str) -> None:
             "Uploaded %s to %s via gcloud storage cp fallback.", local_path, gcs_uri
         )
     except Exception as e:
-        logger.warning("GCS upload skipped/failed for %s (%s)", gcs_uri, e)
+        logger.error("GCS upload failed for %s (%s)", gcs_uri, e)
+        raise RuntimeError(
+            f"GCS upload failed for {gcs_uri} (sdk_err={sdk_err}, cli_err={e})"
+        ) from e
 
 
 def download_gcs_template_if_available(gcs_uri: str, local_path: str) -> bool:
@@ -621,8 +663,7 @@ def export_server_peft_adapter(
             f" ({expected_lora_a_sha256})."
         )
     with open(template_st, "rb") as f_in:
-        h_size = struct.unpack("<Q", f_in.read(8))[0]
-        h_obj = json.loads(f_in.read(h_size).decode("utf-8"))
+        h_obj = _read_safetensors_header(f_in, template_st)
         raw_buf = f_in.read()
     b_keys_sorted = sorted([k for k in h_obj if k != "__metadata__" and "lora_B" in k])
     if len(b_keys_sorted) != len(ndarrays):
@@ -788,6 +829,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         scaling_lambda: float = 1.0,
         residual_gamma: float = 0.56,
         round2_gamma: float = 0.56,
+        round2_step_size: float = 0.05,
         pre_merge_gain_small: float = 1.40,
         pre_merge_gain_large: float = 1.30,
         energy_balance_target_norm: float = 15.5,
@@ -829,6 +871,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         self.scaling_lambda = float(scaling_lambda)
         self.residual_gamma = float(residual_gamma)
         self.round2_gamma = float(round2_gamma)
+        self.round2_step_size = float(round2_step_size)
         self.pre_merge_gain_small = float(pre_merge_gain_small)
         self.pre_merge_gain_large = float(pre_merge_gain_large)
         self.energy_balance_target_norm = float(energy_balance_target_norm)
@@ -1136,9 +1179,10 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 for t_idx in range(len(prev_global))
             ]
             ndarrays = [
-                (b_prev.astype(np.float64) + 0.05 * d_merged.astype(np.float64)).astype(
-                    np.float32
-                )
+                (
+                    b_prev.astype(np.float64)
+                    + self.round2_step_size * d_merged.astype(np.float64)
+                ).astype(np.float32)
                 for b_prev, d_merged in zip(prev_global, merged_deltas)
             ]
             self.current_global = ndarrays
@@ -1426,7 +1470,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                         },
                     },
                     store_id="global",
-                    cluster_name="YOUR_AGGREGATOR_CLUSTER",
+                    cluster_name=None,
                 )
                 _obs.emit_cloud_log(
                     event_type="SERVER_AGGREGATE_FIT_COMPLETE",
@@ -1438,7 +1482,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     component="flwr-superlink",
                     server_round=int(server_round),
                     store_id="global",
-                    cluster_name="YOUR_AGGREGATOR_CLUSTER",
+                    cluster_name=None,
                     scope="global_merged",
                     metrics={
                         "weighted_train_loss": safe_loss,
@@ -1477,10 +1521,12 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     c_verdict,
                     c_status,
                 )
+            unique_confirmed = set(confirmed_stores)
             committed_all = (
                 str(self.last_global_verdict).upper() == "PROMOTE"
                 and len(failures) == 0
-                and len(results) >= max(int(self.min_evaluate_clients), 1)
+                and len(unique_confirmed) == len(confirmed_stores)
+                and len(unique_confirmed) >= max(int(self.min_evaluate_clients), 1)
                 and all(
                     str((r.metrics or {}).get("consensus_verdict", "")).upper()
                     == "PROMOTE"
@@ -1494,7 +1540,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     "evaluation_phase": "promote_commit",
                     "target_round": target_round,
                     "promotion_committed": 1 if committed_all else 0,
-                    "stores_confirmed": len(confirmed_stores),
+                    "stores_confirmed": len(unique_confirmed),
                     "failures": len(failures),
                 },
             )
@@ -1502,23 +1548,40 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             server_round, results, failures
         )
         canary_records = []
-        all_passed = (
-            len(results) >= max(int(self.min_evaluate_clients), 1)
-            and len(failures) == 0
-        )
+        seen_store_ids: set[str] = set()
+        duplicate_store_ids: List[str] = []
+        client_faithfulness_scores: List[float] = []
+        min_quorum = max(int(self.min_evaluate_clients), 1)
+        all_passed = len(failures) == 0
         for client_proxy, eval_res in results:
             m = eval_res.metrics or {}
             c_pass = int(m.get("canary_pass", m.get("canary_passed", 0)))
+            sid = str(m.get("store_id", client_proxy.cid)).strip() or str(
+                client_proxy.cid
+            )
+            if sid in seen_store_ids:
+                duplicate_store_ids.append(sid)
+                all_passed = False
+            else:
+                seen_store_ids.add(sid)
             if c_pass == 0:
                 all_passed = False
+            raw_faith = m.get("faithfulness_score", m.get("mean_faithfulness", 0.0))
+            try:
+                faith_val = float(raw_faith)
+            except (TypeError, ValueError):
+                faith_val = 0.0
+            if faith_val > 0.0:
+                client_faithfulness_scores.append(faith_val)
             rec = {
                 "cid": str(client_proxy.cid),
-                "store_id": str(m.get("store_id", client_proxy.cid)),
+                "store_id": sid,
                 "canary_pass": c_pass,
                 "passed_count": int(m.get("passed_count", 0)),
                 "evaluated_count": int(m.get("evaluated_count", 0)),
                 "pass1_passed_count": int(m.get("pass1_passed_count", 0)),
                 "pass2_passed_count": int(m.get("pass2_passed_count", 0)),
+                "faithfulness_score": round(faith_val, 4),
                 "canary_eval_duration_sec": float(
                     m.get("canary_eval_duration_sec", 0.0)
                 ),
@@ -1530,82 +1593,207 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             canary_records.append(rec)
             logger.info(
                 "  SuperNode %s Canary Gate: canary_pass=%d (%d/%d,"
-                " pass1=%d, pass2=%d, duration=%.2fs), fact_recall=%.2f,"
-                " abstain_rate=%.2f, general_ok=%.2f (%s)",
+                " pass1=%d, pass2=%d, faithfulness=%.2f, duration=%.2fs),"
+                " fact_recall=%.2f, abstain_rate=%.2f, general_ok=%.2f (%s)",
                 rec["store_id"],
                 rec["canary_pass"],
                 rec["passed_count"],
                 rec["evaluated_count"],
                 rec["pass1_passed_count"],
                 rec["pass2_passed_count"],
+                rec["faithfulness_score"],
                 rec["canary_eval_duration_sec"],
                 rec["fact_recall"],
                 rec["abstain_rate"],
                 rec["general_ok"],
                 rec["status"],
             )
+
+        stores_passed = sorted(
+            {rec["store_id"] for rec in canary_records if rec["canary_pass"] == 1}
+        )
+        stores_rejected = sorted(
+            {rec["store_id"] for rec in canary_records if rec["canary_pass"] == 0}
+        )
+        if duplicate_store_ids:
+            logger.error(
+                "Round %d Canary Gate REJECTED: duplicate store_id(s) detected: %s",
+                server_round,
+                duplicate_store_ids,
+            )
+            all_passed = False
+        if len(seen_store_ids) < min_quorum or len(stores_passed) < min_quorum:
+            all_passed = False
+
         ckpt_dir = f"/tmp/checkpoints/round-{server_round}"
         os.makedirs(ckpt_dir, exist_ok=True)
         canary_path = os.path.join(ckpt_dir, "canary.json")
         consensus_path = os.path.join(ckpt_dir, "consensus_verdict.json")
+        gcs_round_prefix = f"{self.gcs_bucket_prefix}/round-{server_round}"
+        pending = self._pending_round_artifacts.get(server_round)
+        publish_error = ""
+
+        def _write_local_verdict_files(
+            verdict_str: str, passed_bool: bool, err_msg: str = ""
+        ) -> None:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            c_payload: Dict[str, Any] = {
+                "flwr_run_id": self.flwr_run_id,
+                "aggregation_session_id": self.aggregation_session_id,
+                "run_id": self.run_id,
+                "round": server_round,
+                "all_passed": bool(passed_bool),
+                "verdict": verdict_str,
+                "stores_passed": stores_passed,
+                "stores_rejected": stores_rejected,
+                "duplicate_store_ids": duplicate_store_ids,
+                "nodes": canary_records,
+                "timestamp": now_iso,
+            }
+            v_payload: Dict[str, Any] = {
+                "flwr_run_id": self.flwr_run_id,
+                "aggregation_session_id": self.aggregation_session_id,
+                "run_id": self.run_id,
+                "round": int(server_round),
+                "verdict": verdict_str,
+                "all_passed": bool(passed_bool),
+                "stores_passed": stores_passed,
+                "stores_rejected": stores_rejected,
+                "duplicate_store_ids": duplicate_store_ids,
+                "num_stores_evaluated": len(seen_store_ids),
+                "min_evaluate_clients": int(self.min_evaluate_clients),
+                "nodes": canary_records,
+                "timestamp": now_iso,
+            }
+            if err_msg:
+                c_payload["publish_error"] = err_msg
+                v_payload["publish_error"] = err_msg
+            with open(canary_path, "w", encoding="utf-8") as f:
+                json.dump(c_payload, f, indent=2)
+            with open(consensus_path, "w", encoding="utf-8") as f:
+                json.dump(v_payload, f, indent=2)
+
+        # Fail-closed publication: commit PROMOTE only AFTER all GCS uploads succeed.
+        if all_passed:
+            _write_local_verdict_files("PROMOTE", True)
+            gcs_promoted_prefix = f"{self.gcs_bucket_prefix}/promoted"
+            try:
+                upload_file_to_gcs(
+                    consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"
+                )
+                upload_file_to_gcs(canary_path, f"{gcs_round_prefix}/canary.json")
+                if pending:
+                    pending["metadata"]["status"] = "promoted"
+                    pending["metadata"]["canary_verdict"] = "PROMOTE"
+                    with open(pending["metadata_path"], "w", encoding="utf-8") as f:
+                        json.dump(pending["metadata"], f, indent=2)
+                    upload_file_to_gcs(
+                        pending["npz_primary"],
+                        f"{gcs_round_prefix}/lora_b_aggregated.npz",
+                    )
+                    upload_file_to_gcs(
+                        pending["npz_alias"],
+                        f"{gcs_round_prefix}/round-{server_round}-lora_b.npz",
+                    )
+                    upload_file_to_gcs(
+                        pending["metadata_path"], f"{gcs_round_prefix}/metadata.json"
+                    )
+                    upload_file_to_gcs(
+                        pending["npz_primary"],
+                        f"{gcs_promoted_prefix}/lora_b_aggregated.npz",
+                    )
+                    upload_file_to_gcs(
+                        pending["metadata_path"], f"{gcs_promoted_prefix}/metadata.json"
+                    )
+                    upload_file_to_gcs(
+                        canary_path, f"{gcs_promoted_prefix}/canary.json"
+                    )
+                    upload_file_to_gcs(
+                        consensus_path, f"{gcs_promoted_prefix}/consensus_verdict.json"
+                    )
+                    if pending.get("safetensors_path") and pending.get(
+                        "adapter_cfg_path"
+                    ):
+                        upload_file_to_gcs(
+                            pending["safetensors_path"],
+                            f"{gcs_round_prefix}/adapter_model.safetensors",
+                        )
+                        upload_file_to_gcs(
+                            pending["adapter_cfg_path"],
+                            f"{gcs_round_prefix}/adapter_config.json",
+                        )
+                        upload_file_to_gcs(
+                            pending["safetensors_path"],
+                            f"{gcs_promoted_prefix}/adapter_model.safetensors",
+                        )
+                        upload_file_to_gcs(
+                            pending["adapter_cfg_path"],
+                            f"{gcs_promoted_prefix}/adapter_config.json",
+                        )
+                        upload_file_to_gcs(
+                            pending["safetensors_path"],
+                            f"{self.global_adapter_gcs_prefix}/adapter_model.safetensors",
+                        )
+                        upload_file_to_gcs(
+                            pending["adapter_cfg_path"],
+                            f"{self.global_adapter_gcs_prefix}/adapter_config.json",
+                        )
+                    upload_file_to_gcs(
+                        pending["metadata_path"],
+                        f"{self.global_adapter_gcs_prefix}/metadata.json",
+                    )
+                    upload_file_to_gcs(
+                        canary_path, f"{self.global_adapter_gcs_prefix}/canary.json"
+                    )
+                    upload_file_to_gcs(
+                        consensus_path,
+                        f"{self.global_adapter_gcs_prefix}/consensus_verdict.json",
+                    )
+                logger.info(
+                    "Round %d Canary Gate PASSED (verdict=PROMOTE, stores_passed=%s):"
+                    " promoted candidate/ -> %s/, %s/, and %s/",
+                    server_round,
+                    stores_passed,
+                    gcs_round_prefix,
+                    gcs_promoted_prefix,
+                    self.global_adapter_gcs_prefix,
+                )
+            except Exception as exc:
+                publish_error = str(exc)
+                all_passed = False
+                if pending:
+                    pending["metadata"]["status"] = "publish_failed_rejected"
+                    pending["metadata"]["canary_verdict"] = "REJECT"
+                    with open(pending["metadata_path"], "w", encoding="utf-8") as f:
+                        json.dump(pending["metadata"], f, indent=2)
+                _write_local_verdict_files("REJECT", False, err_msg=publish_error)
+                logger.error(
+                    "Fail-closed: GCS publication failed for round %d (%s);"
+                    " flipping verdict to REJECT.",
+                    server_round,
+                    publish_error,
+                )
+        else:
+            _write_local_verdict_files("REJECT", False)
+            try:
+                upload_file_to_gcs(
+                    consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"
+                )
+                upload_file_to_gcs(canary_path, f"{gcs_round_prefix}/canary.json")
+            except Exception as exc:
+                logger.warning(
+                    "Could not upload REJECT consensus_verdict.json for round %d to %s: %s",
+                    server_round,
+                    gcs_round_prefix,
+                    exc,
+                )
+
         verdict = "PROMOTE" if all_passed else "REJECT"
-        stores_passed = [
-            rec["store_id"] for rec in canary_records if rec["canary_pass"] == 1
-        ]
-        stores_rejected = [
-            rec["store_id"] for rec in canary_records if rec["canary_pass"] == 0
-        ]
         self.last_global_verdict = verdict
         self._last_stores_passed = list(stores_passed)
         self._last_stores_rejected = list(stores_rejected)
         self._round_verdicts[server_round] = verdict
 
-        canary_payload = {
-            "flwr_run_id": self.flwr_run_id,
-            "aggregation_session_id": self.aggregation_session_id,
-            "run_id": self.run_id,
-            "round": server_round,
-            "all_passed": all_passed,
-            "verdict": verdict,
-            "stores_passed": stores_passed,
-            "stores_rejected": stores_rejected,
-            "nodes": canary_records,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        consensus_payload = {
-            "flwr_run_id": self.flwr_run_id,
-            "aggregation_session_id": self.aggregation_session_id,
-            "run_id": self.run_id,
-            "round": int(server_round),
-            "verdict": verdict,
-            "all_passed": bool(all_passed),
-            "stores_passed": stores_passed,
-            "stores_rejected": stores_rejected,
-            "num_stores_evaluated": len(results),
-            "min_evaluate_clients": int(self.min_evaluate_clients),
-            "nodes": canary_records,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        with open(canary_path, "w", encoding="utf-8") as f:
-            json.dump(canary_payload, f, indent=2)
-        with open(consensus_path, "w", encoding="utf-8") as f:
-            json.dump(consensus_payload, f, indent=2)
-
-        gcs_round_prefix = f"{self.gcs_bucket_prefix}/round-{server_round}"
-        try:
-            upload_file_to_gcs(
-                consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"
-            )
-            upload_file_to_gcs(canary_path, f"{gcs_round_prefix}/canary.json")
-        except Exception as e:
-            logger.warning(
-                "Could not upload consensus_verdict.json for round %d to %s: %s",
-                server_round,
-                gcs_round_prefix,
-                e,
-            )
-
-        pending = self._pending_round_artifacts.get(server_round)
         if all_passed:
             self._last_promoted_round = int(server_round)
             if self.current_global is not None:
@@ -1613,99 +1801,19 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         else:
             if self._last_promoted_global is not None:
                 self.current_global = [a.copy() for a in self._last_promoted_global]
-
-        if all_passed and pending:
-            gcs_promoted_prefix = f"{self.gcs_bucket_prefix}/promoted"
-            pending["metadata"]["status"] = "promoted"
-            pending["metadata"]["canary_verdict"] = verdict
-            with open(pending["metadata_path"], "w", encoding="utf-8") as f:
-                json.dump(pending["metadata"], f, indent=2)
-            try:
-                upload_file_to_gcs(
-                    pending["npz_primary"],
-                    f"{gcs_round_prefix}/lora_b_aggregated.npz",
-                )
-                upload_file_to_gcs(
-                    pending["npz_alias"],
-                    f"{gcs_round_prefix}/round-{server_round}-lora_b.npz",
-                )
-                upload_file_to_gcs(
-                    pending["metadata_path"], f"{gcs_round_prefix}/metadata.json"
-                )
-                upload_file_to_gcs(
-                    pending["npz_primary"],
-                    f"{gcs_promoted_prefix}/lora_b_aggregated.npz",
-                )
-                upload_file_to_gcs(
-                    pending["metadata_path"], f"{gcs_promoted_prefix}/metadata.json"
-                )
-                upload_file_to_gcs(canary_path, f"{gcs_promoted_prefix}/canary.json")
-                upload_file_to_gcs(
-                    consensus_path, f"{gcs_promoted_prefix}/consensus_verdict.json"
-                )
-                if pending.get("safetensors_path") and pending.get("adapter_cfg_path"):
-                    upload_file_to_gcs(
-                        pending["safetensors_path"],
-                        f"{gcs_round_prefix}/adapter_model.safetensors",
-                    )
-                    upload_file_to_gcs(
-                        pending["adapter_cfg_path"],
-                        f"{gcs_round_prefix}/adapter_config.json",
-                    )
-                    upload_file_to_gcs(
-                        pending["safetensors_path"],
-                        f"{gcs_promoted_prefix}/adapter_model.safetensors",
-                    )
-                    upload_file_to_gcs(
-                        pending["adapter_cfg_path"],
-                        f"{gcs_promoted_prefix}/adapter_config.json",
-                    )
-                    upload_file_to_gcs(
-                        pending["safetensors_path"],
-                        f"{self.global_adapter_gcs_prefix}/adapter_model.safetensors",
-                    )
-                    upload_file_to_gcs(
-                        pending["adapter_cfg_path"],
-                        f"{self.global_adapter_gcs_prefix}/adapter_config.json",
-                    )
-                upload_file_to_gcs(
-                    pending["metadata_path"],
-                    f"{self.global_adapter_gcs_prefix}/metadata.json",
-                )
-                upload_file_to_gcs(
-                    canary_path, f"{self.global_adapter_gcs_prefix}/canary.json"
-                )
-                upload_file_to_gcs(
-                    consensus_path,
-                    f"{self.global_adapter_gcs_prefix}/consensus_verdict.json",
-                )
-                logger.info(
-                    "Round %d Canary Gate PASSED (verdict=%s, stores_passed=%s):"
-                    " promoted candidate/ -> %s/, %s/, and %s/",
-                    server_round,
-                    verdict,
-                    stores_passed,
-                    gcs_round_prefix,
-                    gcs_promoted_prefix,
-                    self.global_adapter_gcs_prefix,
-                )
-            except Exception as e:
-                logger.error(
-                    "Failed to publish promoted round %d checkpoint to GCS: %s",
-                    server_round,
-                    e,
-                )
-        else:
             logger.error(
                 "Round %d Canary Gate REJECTED (all_passed=%s, stores_passed=%s,"
-                " stores_rejected=%s, results=%d, failures=%d). Candidate was NOT"
-                " promoted to round-%d/, promoted/, or %s/.",
+                " stores_rejected=%s, unique_stores=%d, duplicates=%s, failures=%d,"
+                " publish_error=%s). Candidate was NOT promoted to round-%d/,"
+                " promoted/, or %s/.",
                 server_round,
                 all_passed,
                 stores_passed,
                 stores_rejected,
-                len(results),
+                len(seen_store_ids),
+                duplicate_store_ids,
                 len(failures),
+                publish_error or "none",
                 server_round,
                 self.global_adapter_gcs_prefix,
             )
@@ -1714,8 +1822,19 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         metrics_aggregated["all_canaries_passed"] = 1 if all_passed else 0
         metrics_aggregated["verdict"] = verdict
         metrics_aggregated["consensus_verdict_path"] = consensus_path
+        if publish_error:
+            metrics_aggregated["publish_error"] = publish_error
         try:
             consensus_ratio = 1.0 if all_passed else 0.0
+            mean_faithfulness = (
+                round(
+                    sum(client_faithfulness_scores)
+                    / float(len(client_faithfulness_scores)),
+                    4,
+                )
+                if client_faithfulness_scores
+                else 0.0
+            )
             _obs.update_metrics_state(
                 updates={
                     "current_round": int(server_round),
@@ -1723,14 +1842,13 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     "canary_pass_ratio": {
                         cat: float(consensus_ratio) for cat in _obs.CANARY_CATEGORIES
                     },
-                    "canary_faithfulness_score": 4.86 if all_passed else 0.0,
-                    "canary_promotions_total": {
-                        "PROMOTE": int(server_round) if all_passed else 0,
-                        "REJECT": 0 if all_passed else 1,
-                    },
+                    "canary_faithfulness_score": mean_faithfulness,
+                    "canary_promotions_delta": (
+                        {"PROMOTE": 1} if all_passed else {"REJECT": 1}
+                    ),
                 },
                 store_id="global",
-                cluster_name="YOUR_AGGREGATOR_CLUSTER",
+                cluster_name=None,
             )
             _obs.emit_cloud_log(
                 event_type="SERVER_AGGREGATE_EVALUATE_COMPLETE",
@@ -1742,12 +1860,13 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 component="flwr-superlink",
                 server_round=int(server_round),
                 store_id="global",
-                cluster_name="YOUR_AGGREGATOR_CLUSTER",
+                cluster_name=None,
                 scope="fleet-consensus",
                 metrics={
                     "canary_pass_ratio": float(consensus_ratio),
+                    "canary_faithfulness_score": mean_faithfulness,
                     "all_passed": 1 if all_passed else 0,
-                    "num_stores_evaluated": len(results),
+                    "num_stores_evaluated": len(seen_store_ids),
                 },
             )
         except Exception as exc:
@@ -1767,12 +1886,25 @@ def server_fn(context: Context) -> ServerAppComponents:
     num_rounds = int(run_cfg.get("num-server-rounds", 1))
     min_clients = int(run_cfg.get("min-clients", 2))
     raw_gcs_bucket = (
-        str(
-            run_cfg.get("gcs-bucket", run_cfg.get("gcs_bucket", "gs://YOUR_GCS_BUCKET"))
-        )
+        str(run_cfg.get("gcs-bucket", run_cfg.get("gcs_bucket", "")))
         .strip()
         .rstrip("/")
     )
+    if not raw_gcs_bucket or "YOUR_GCS_BUCKET" in raw_gcs_bucket:
+        env_ckpt_prefix = (
+            os.environ.get("GCS_CHECKPOINT_PREFIX", "").strip().rstrip("/")
+        )
+        env_bucket = os.environ.get("GCS_BUCKET_URI", "").strip().rstrip(
+            "/"
+        ) or os.environ.get("GCS_BUCKET", "").strip().rstrip("/")
+        if env_bucket and "YOUR_GCS_BUCKET" not in env_bucket:
+            raw_gcs_bucket = env_bucket
+        elif env_ckpt_prefix and "YOUR_GCS_BUCKET" not in env_ckpt_prefix:
+            raw_gcs_bucket = (
+                env_ckpt_prefix[: -len("/checkpoints")]
+                if env_ckpt_prefix.endswith("/checkpoints")
+                else env_ckpt_prefix
+            )
     if raw_gcs_bucket and not raw_gcs_bucket.startswith(("gs://", "/")):
         gcs_bucket = f"gs://{raw_gcs_bucket}"
     else:
@@ -1788,7 +1920,11 @@ def server_fn(context: Context) -> ServerAppComponents:
         .strip()
         .rstrip("/")
     )
-    if not raw_global_prefix or raw_global_prefix == DEFAULT_GLOBAL_ADAPTER_GCS_PREFIX:
+    if (
+        not raw_global_prefix
+        or raw_global_prefix == DEFAULT_GLOBAL_ADAPTER_GCS_PREFIX
+        or "YOUR_GCS_BUCKET" in raw_global_prefix
+    ):
         global_adapter_prefix = f"{gcs_bucket}/adapters/global/v1.0-federated"
     else:
         global_adapter_prefix = raw_global_prefix
@@ -1802,14 +1938,16 @@ def server_fn(context: Context) -> ServerAppComponents:
     scaling_lambda = float(run_cfg.get("scaling-lambda", 1.0))
     residual_gamma = float(run_cfg.get("residual-gamma", 0.85))
     round2_gamma = float(run_cfg.get("round2-gamma", residual_gamma))
+    round2_step_size = float(
+        run_cfg.get("round2-step-size", run_cfg.get("round2_step_size", 0.05))
+    )
     pre_merge_gain_small = float(run_cfg.get("pre-merge-gain-small", 1.40))
     pre_merge_gain_large = float(run_cfg.get("pre-merge-gain-large", 1.30))
     energy_balance_target_norm = float(run_cfg.get("energy-balance-target-norm", 15.5))
     clipping_norm = float(run_cfg.get("clipping-norm", 15.0))
-    enable_dp_clipping = str(run_cfg.get("enable-dp-clipping", "false")).lower() in (
-        "true",
-        "1",
-        "yes",
+    enable_dp_clipping = _parse_bool_flag(
+        run_cfg.get("enable-dp-clipping", run_cfg.get("enable_dp_clipping", False)),
+        default=False,
     )
     logger.info(
         "Initializing ServerApp with flwr_run_id='%s', mode='%s', num_rounds=%d,"
@@ -1854,6 +1992,7 @@ def server_fn(context: Context) -> ServerAppComponents:
             scaling_lambda=scaling_lambda,
             residual_gamma=residual_gamma,
             round2_gamma=round2_gamma,
+            round2_step_size=round2_step_size,
             pre_merge_gain_small=pre_merge_gain_small,
             pre_merge_gain_large=pre_merge_gain_large,
             energy_balance_target_norm=energy_balance_target_norm,
@@ -1864,10 +2003,14 @@ def server_fn(context: Context) -> ServerAppComponents:
             on_evaluate_config_fn=eval_config_fn,
         )
         if enable_dp_clipping:
+            # Experimental DP wrapper (disabled by default in pyproject.toml).
+            # Note: DifferentialPrivacyClientSideFixedClipping adds Gaussian noise
+            # after base_strategy.aggregate_fit() stages candidate artifacts.
             noise_mult = float(run_cfg.get("dp-noise-multiplier", 0.0))
-            logger.info(
-                "Wrapping strategy with DifferentialPrivacyClientSideFixedClipping "
-                "(clipping_norm=%.2f, noise_multiplier=%.4f)",
+            logger.warning(
+                "Enabling experimental DifferentialPrivacyClientSideFixedClipping"
+                " (clipping_norm=%.2f, noise_multiplier=%.4f); note noise is"
+                " applied outside base_strategy.aggregate_fit().",
                 clipping_norm,
                 noise_mult,
             )
