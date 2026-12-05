@@ -17,6 +17,12 @@
   - [Hybrid Cloud AI Agents Reference Implementation](/software-only/bare-metal/hybridcloud-agents/docs/reference-implementation.md)
   - [Hybrid Cloud AI Agents User Guide](/software-only/bare-metal/hybridcloud-agents/docs/user-guide.md)
 
+## Federated Learning for Edge AI
+
+- [Federated Learning for Edge AI on Distributed Cloud software only Reference Architecture](/software-only/bare-metal/fed-lora/README.md)
+  - [Federated Learning for Edge AI Reference Implementation](/software-only/bare-metal/fed-lora/docs/reference-implementation.md)
+  - [Federated Learning for Edge AI User Guide](/software-only/bare-metal/fed-lora/docs/user-guide.md)
+
 ## ARCHIVED Solutions
 
 - [Google Distributed Cloud (software only) for bare metal reference architecture](/docs/software-only_bare-metal_reference-architecture/README.md)

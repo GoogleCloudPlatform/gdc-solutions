@@ -1,0 +1,614 @@
+{
+  "displayName": "Federated Learning for Edge AI (Fed-LoRA)",
+  "mosaicLayout": {
+    "columns": 12,
+    "tiles": [
+      {
+        "height": 1,
+        "widget": {
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "vLLM serving latency, cache usage, and sleep state on each edge cluster"
+          },
+          "title": "Edge serving"
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 0
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "vLLM request rate and latency (p95) by edge cluster",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "p95 latency (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le, cluster) (rate(vllm:e2e_request_latency_seconds_bucket{namespace=\"fed-lora-poc\"}[5m])))"
+                }
+              },
+              {
+                "legendTemplate": "p95 time to first token (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le, cluster) (rate(vllm:time_to_first_token_seconds_bucket{namespace=\"fed-lora-poc\"}[5m])))"
+                }
+              },
+              {
+                "legendTemplate": "Requests per second (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y2",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (cluster) (rate(vllm:request_success_total{namespace=\"fed-lora-poc\"}[5m]))"
+                }
+              }
+            ],
+            "y2Axis": {
+              "label": "Requests per second",
+              "scale": "LINEAR"
+            },
+            "yAxis": {
+              "label": "Seconds",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 1
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "vLLM KV cache usage and sleep state",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "KV cache usage (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (vllm:kv_cache_usage_perc)"
+                }
+              },
+              {
+                "legendTemplate": "Sleeping (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (fed_lora_vllm_is_sleeping{store_id!=\"global\"})"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Ratio / state",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 1
+      },
+      {
+        "height": 1,
+        "widget": {
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "GPU utilization, memory, power, and temperature on each edge node"
+          },
+          "title": "GPU (NVIDIA DCGM Exporter)"
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 5
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "GPU utilization and memory copy utilization",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "GPU utilization (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (DCGM_FI_DEV_GPU_UTIL)"
+                }
+              },
+              {
+                "legendTemplate": "Memory copy utilization (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (DCGM_FI_DEV_MEM_COPY_UTIL)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Percent",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 6
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "GPU framebuffer memory used and free",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Used (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (DCGM_FI_DEV_FB_USED)"
+                }
+              },
+              {
+                "legendTemplate": "Free (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (DCGM_FI_DEV_FB_FREE)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "MiB",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 6
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "GPU power usage",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Power (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (DCGM_FI_DEV_POWER_USAGE)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Watts",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 10
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "GPU temperature",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Temperature (${metric.labels.cluster})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster) (DCGM_FI_DEV_GPU_TEMP)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Celsius",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 10
+      },
+      {
+        "height": 1,
+        "widget": {
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "CPU, memory, and restarts for SuperLink, SuperNode, trainer, and vLLM containers"
+          },
+          "title": "Flower and serving pod resources"
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 14
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Edge pod CPU usage",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "${metric.labels.cluster_name} / ${metric.labels.container_name}",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (cluster_name, container_name) (rate(kubernetes_io:anthos_container_cpu_core_usage_time{namespace_name=\"fed-lora-poc\"}[5m]))"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Cores",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 15
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Edge pod memory usage",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "${metric.labels.cluster_name} / ${metric.labels.container_name}",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (cluster_name, container_name) (kubernetes_io:anthos_container_memory_used_bytes{namespace_name=\"fed-lora-poc\"})"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Bytes",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 15
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Central SuperLink CPU usage",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "${metric.labels.cluster_name} / ${metric.labels.container_name}",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (cluster_name, container_name) (rate(kubernetes_io:container_cpu_core_usage_time{namespace_name=\"fed-lora-aggregator\"}[5m]))"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Cores",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 19
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Central SuperLink memory usage",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "${metric.labels.cluster_name} / ${metric.labels.container_name}",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (cluster_name, container_name) (kubernetes_io:container_memory_used_bytes{namespace_name=\"fed-lora-aggregator\"})"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Bytes",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 19
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Container restarts (edge and central)",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "${metric.labels.cluster_name} / ${metric.labels.container_name}",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster_name, container_name) (kubernetes_io:anthos_container_restart_count{namespace_name=\"fed-lora-poc\"})"
+                }
+              },
+              {
+                "legendTemplate": "${metric.labels.cluster_name} / ${metric.labels.container_name}",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (cluster_name, container_name) (kubernetes_io:container_restart_count{namespace_name=\"fed-lora-aggregator\"})"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Restarts",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 23
+      },
+      {
+        "height": 1,
+        "widget": {
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "Training rounds, canary consensus, and adapter promotion across edge clusters"
+          },
+          "title": "Federated learning"
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 27
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Federated training loss by edge cluster",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Loss (${metric.labels.store_id})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (store_id) (fed_lora_round_loss{loss_type=\"kl_prox_total\"})"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Loss",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 28
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Current federated round",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Round (${metric.labels.scope} / ${metric.labels.store_id})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (scope, store_id) (fed_lora_current_round)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Round",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 28
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Canary pass ratio by scope",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Pass ratio (${metric.labels.scope})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "avg by (scope) (fed_lora_canary_pass_ratio)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Ratio",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 32
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Adapter promotions by verdict",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Promotions (${metric.labels.verdict})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (verdict) (fed_lora_canary_promotions_total{scope=\"fleet-consensus\"})"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Count",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 32
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Federated payload size per round",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Payload (${metric.labels.store_id} / ${metric.labels.direction})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (store_id, direction) (fed_lora_payload_bytes)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Bytes",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 0,
+        "yPos": 36
+      },
+      {
+        "height": 4,
+        "widget": {
+          "title": "Training phase duration",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Duration (${metric.labels.store_id} / ${metric.labels.phase})",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (store_id, phase) (fed_lora_phase_duration_seconds)"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Seconds",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 6,
+        "xPos": 6,
+        "yPos": 36
+      },
+      {
+        "height": 1,
+        "widget": {
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "Structured federated learning and canary consensus events"
+          },
+          "title": "Logs"
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 40
+      },
+      {
+        "height": 4,
+        "widget": {
+          "logsPanel": {
+            "filter": "resource.type=\"k8s_container\" (resource.labels.namespace_name=\"fed-lora-poc\" OR resource.labels.namespace_name=\"fed-lora-aggregator\") (jsonPayload.event_type:* OR labels.event_type:*)",
+            "resourceNames": []
+          },
+          "title": "Federated learning and canary consensus structured logs"
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 41
+      }
+    ]
+  }
+}
