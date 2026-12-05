@@ -273,6 +273,7 @@ noheader
 nohup
 nologin
 nomos
+nonbinary
 noninteractive
 nopasswd
 nounits
@@ -339,6 +340,7 @@ qlora
 qwen
 ratelimit
 rawfile
+rdir
 readyz
 recorddict
 recordset
@@ -353,6 +355,7 @@ respawn
 restrictor
 returncode
 rglob
+rnum
 rollouts
 rolname
 rootsync

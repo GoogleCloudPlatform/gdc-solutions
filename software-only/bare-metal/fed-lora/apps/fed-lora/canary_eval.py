@@ -811,13 +811,30 @@ def query_vllm_chat(
     except requests.RequestException as direct_exc:
         last_exc = direct_exc
 
-    # 2. Local Kubernetes port-forward on operator workstation (18081/18082 or 18001/18002)
-    is_store2 = str(store_id) == "2" or "18082" in vllm_url or "18002" in vllm_url
-    candidate_ports = (
-        [os.environ.get("STORE2_PF_PORT", "18082"), "18082", "18002"]
-        if is_store2
-        else [os.environ.get("STORE1_PF_PORT", "18081"), "18081", "18001"]
+    # 2. Local Kubernetes port-forward on operator workstation (18080+N or 18000+N)
+    store_num_match = re.fullmatch(
+        r"(?:store[-_]?)?([1-9]\d*)", str(store_id).strip().lower()
     )
+    url_port_match = re.search(r":(1808|1800)([1-9]\d*)(?:/|$)", str(vllm_url))
+    if store_num_match:
+        store_num = store_num_match.group(1)
+        if store_num == "1" and url_port_match and url_port_match.group(2) != "1":
+            store_num = url_port_match.group(2)
+    elif url_port_match:
+        store_num = url_port_match.group(2)
+    else:
+        store_num = ""
+
+    if store_num:
+        store_idx = int(store_num)
+        env_port = os.environ.get(f"STORE{store_num}_PF_PORT", "").strip()
+        default_ports = [str(18080 + store_idx), str(18000 + store_idx)]
+        candidate_ports = [p for p in ([env_port] + default_ports) if p]
+        ctx = os.environ.get(f"STORE{store_num}_CONTEXT", "").strip()
+    else:
+        candidate_ports = []
+        ctx = ""
+
     for pf_port in dict.fromkeys(candidate_ports):
         pf_endpoint = f"http://127.0.0.1:{pf_port}/v1/chat/completions"
         try:
@@ -843,11 +860,6 @@ def query_vllm_chat(
             continue
 
     # 3. Fallback to Connect Gateway kubectl exec on vllm-gemma4 when invoked from operator workstation
-    ctx = (
-        os.environ.get("STORE2_CONTEXT", "")
-        if is_store2
-        else os.environ.get("STORE1_CONTEXT", "")
-    )
     if not ctx:
         raise last_exc
     in_cluster_url = "http://127.0.0.1:8000/v1/chat/completions"

@@ -893,8 +893,231 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         self._last_stores_passed: List[str] = []
         self._last_stores_rejected: List[str] = []
         self._round_verdicts: Dict[int, str] = {}
+        self._round_stores: Dict[int, Tuple[List[str], List[str]]] = {}
+        self._round_verdict_context: Dict[int, Dict[str, Any]] = {}
         self.comm_tracker = CommunicationTracker()
         self._pending_round_artifacts: Dict[int, Dict[str, Any]] = {}
+
+    def _write_local_verdict_files(
+        self,
+        canary_path: str,
+        consensus_path: str,
+        server_round: int,
+        verdict_str: str,
+        passed_bool: bool,
+        stores_passed: List[str],
+        stores_rejected: List[str],
+        duplicate_store_ids: List[str],
+        canary_records: List[Dict[str, Any]],
+        num_stores_evaluated: int,
+        err_msg: str = "",
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        c_payload: Dict[str, Any] = {
+            "flwr_run_id": self.flwr_run_id,
+            "aggregation_session_id": self.aggregation_session_id,
+            "run_id": self.run_id,
+            "round": int(server_round),
+            "all_passed": bool(passed_bool),
+            "verdict": verdict_str,
+            "stores_passed": stores_passed,
+            "stores_rejected": stores_rejected,
+            "duplicate_store_ids": duplicate_store_ids,
+            "nodes": canary_records,
+            "timestamp": now_iso,
+        }
+        v_payload: Dict[str, Any] = {
+            "flwr_run_id": self.flwr_run_id,
+            "aggregation_session_id": self.aggregation_session_id,
+            "run_id": self.run_id,
+            "round": int(server_round),
+            "verdict": verdict_str,
+            "all_passed": bool(passed_bool),
+            "stores_passed": stores_passed,
+            "stores_rejected": stores_rejected,
+            "duplicate_store_ids": duplicate_store_ids,
+            "num_stores_evaluated": int(num_stores_evaluated),
+            "min_evaluate_clients": int(self.min_evaluate_clients),
+            "nodes": canary_records,
+            "timestamp": now_iso,
+        }
+        if err_msg:
+            c_payload["publish_error"] = err_msg
+            v_payload["publish_error"] = err_msg
+        with open(canary_path, "w", encoding="utf-8") as f:
+            json.dump(c_payload, f, indent=2)
+        with open(consensus_path, "w", encoding="utf-8") as f:
+            json.dump(v_payload, f, indent=2)
+
+    def _publish_promoted_aliases(self, target_round: int) -> Tuple[bool, str]:
+        """Publishes GCS promoted/ and global_adapter_gcs_prefix/ after final commit.
+
+        Uploads all weight, config, metadata, and canary artifacts FIRST, and
+        writes consensus_verdict.json LAST as the final commit marker. On any
+        upload exception, flips local verdict/metadata files to REJECT and
+        best-effort overwrites round-{target_round}/consensus_verdict.json plus
+        any already-written alias metadata/canary/verdict URIs with REJECT.
+        """
+        pending = self._pending_round_artifacts.get(target_round)
+        v_ctx = self._round_verdict_context.get(target_round)
+        if pending is None and v_ctx is None:
+            return (True, "")
+
+        gcs_round_prefix = (
+            str(v_ctx["gcs_round_prefix"])
+            if v_ctx is not None
+            else f"{self.gcs_bucket_prefix}/round-{target_round}"
+        )
+        gcs_promoted_prefix = f"{self.gcs_bucket_prefix}/promoted"
+        canary_path = str(v_ctx["canary_path"]) if v_ctx is not None else ""
+        consensus_path = str(v_ctx["consensus_path"]) if v_ctx is not None else ""
+
+        uploaded_metadata_uris: List[str] = []
+        uploaded_canary_uris: List[str] = []
+        uploaded_verdict_uris: List[str] = []
+        try:
+            # 1. Stage promoted/ weights, configs, metadata, and canary BEFORE verdict.
+            if pending is not None:
+                pending["metadata"]["status"] = "promoted"
+                pending["metadata"]["canary_verdict"] = "PROMOTE"
+                with open(pending["metadata_path"], "w", encoding="utf-8") as f:
+                    json.dump(pending["metadata"], f, indent=2)
+                upload_file_to_gcs(
+                    pending["npz_primary"],
+                    f"{gcs_promoted_prefix}/lora_b_aggregated.npz",
+                )
+                if pending.get("safetensors_path") and pending.get("adapter_cfg_path"):
+                    upload_file_to_gcs(
+                        pending["safetensors_path"],
+                        f"{gcs_promoted_prefix}/adapter_model.safetensors",
+                    )
+                    upload_file_to_gcs(
+                        pending["adapter_cfg_path"],
+                        f"{gcs_promoted_prefix}/adapter_config.json",
+                    )
+                promoted_meta_uri = f"{gcs_promoted_prefix}/metadata.json"
+                upload_file_to_gcs(pending["metadata_path"], promoted_meta_uri)
+                uploaded_metadata_uris.append(promoted_meta_uri)
+            if canary_path:
+                promoted_canary_uri = f"{gcs_promoted_prefix}/canary.json"
+                upload_file_to_gcs(canary_path, promoted_canary_uri)
+                uploaded_canary_uris.append(promoted_canary_uri)
+
+            # 2. Stage global_adapter_gcs_prefix weights, configs, metadata, and canary BEFORE verdict.
+            if pending is not None:
+                if pending.get("safetensors_path") and pending.get("adapter_cfg_path"):
+                    upload_file_to_gcs(
+                        pending["safetensors_path"],
+                        f"{self.global_adapter_gcs_prefix}/adapter_model.safetensors",
+                    )
+                    upload_file_to_gcs(
+                        pending["adapter_cfg_path"],
+                        f"{self.global_adapter_gcs_prefix}/adapter_config.json",
+                    )
+                global_meta_uri = f"{self.global_adapter_gcs_prefix}/metadata.json"
+                upload_file_to_gcs(pending["metadata_path"], global_meta_uri)
+                uploaded_metadata_uris.append(global_meta_uri)
+            if canary_path:
+                global_canary_uri = f"{self.global_adapter_gcs_prefix}/canary.json"
+                upload_file_to_gcs(canary_path, global_canary_uri)
+                uploaded_canary_uris.append(global_canary_uri)
+
+            # 3. Single final commit step: publish consensus_verdict.json LAST.
+            if consensus_path:
+                promoted_verdict_uri = f"{gcs_promoted_prefix}/consensus_verdict.json"
+                upload_file_to_gcs(consensus_path, promoted_verdict_uri)
+                uploaded_verdict_uris.append(promoted_verdict_uri)
+                global_verdict_uri = (
+                    f"{self.global_adapter_gcs_prefix}/consensus_verdict.json"
+                )
+                upload_file_to_gcs(consensus_path, global_verdict_uri)
+                uploaded_verdict_uris.append(global_verdict_uri)
+
+            logger.info(
+                "[ConsensusCommit] Published final committed round %d artifacts"
+                " to %s/ and %s/ (consensus_verdict.json uploaded last).",
+                target_round,
+                gcs_promoted_prefix,
+                self.global_adapter_gcs_prefix,
+            )
+            return (True, "")
+        except Exception as exc:
+            err_msg = str(exc)
+            logger.error(
+                "[ConsensusCommit] Fail-closed: GCS promoted/global alias"
+                " publication failed for round %d (%s); flipping verdict to"
+                " REJECT.",
+                target_round,
+                err_msg,
+            )
+            if pending is not None:
+                pending["metadata"]["status"] = "publish_failed_rejected"
+                pending["metadata"]["canary_verdict"] = "REJECT"
+                with open(pending["metadata_path"], "w", encoding="utf-8") as f:
+                    json.dump(pending["metadata"], f, indent=2)
+                meta_rollback_uris = list(
+                    dict.fromkeys(
+                        [f"{gcs_round_prefix}/metadata.json", *uploaded_metadata_uris]
+                    )
+                )
+                for meta_uri in meta_rollback_uris:
+                    try:
+                        upload_file_to_gcs(pending["metadata_path"], meta_uri)
+                    except Exception as rb_exc:
+                        logger.warning(
+                            "Best-effort REJECT metadata overwrite failed for %s: %s",
+                            meta_uri,
+                            rb_exc,
+                        )
+            if v_ctx is not None:
+                self._write_local_verdict_files(
+                    canary_path=canary_path,
+                    consensus_path=consensus_path,
+                    server_round=target_round,
+                    verdict_str="REJECT",
+                    passed_bool=False,
+                    stores_passed=list(v_ctx["stores_passed"]),
+                    stores_rejected=list(v_ctx["stores_rejected"]),
+                    duplicate_store_ids=list(v_ctx["duplicate_store_ids"]),
+                    canary_records=list(v_ctx["canary_records"]),
+                    num_stores_evaluated=int(v_ctx["num_stores_evaluated"]),
+                    err_msg=err_msg,
+                )
+                if canary_path:
+                    can_rollback_uris = list(
+                        dict.fromkeys(
+                            [f"{gcs_round_prefix}/canary.json", *uploaded_canary_uris]
+                        )
+                    )
+                    for can_uri in can_rollback_uris:
+                        try:
+                            upload_file_to_gcs(canary_path, can_uri)
+                        except Exception as rb_exc:
+                            logger.warning(
+                                "Best-effort REJECT canary overwrite failed for %s: %s",
+                                can_uri,
+                                rb_exc,
+                            )
+                if consensus_path:
+                    verdict_rollback_uris = list(
+                        dict.fromkeys(
+                            [
+                                f"{gcs_round_prefix}/consensus_verdict.json",
+                                *uploaded_verdict_uris,
+                            ]
+                        )
+                    )
+                    for v_uri in verdict_rollback_uris:
+                        try:
+                            upload_file_to_gcs(consensus_path, v_uri)
+                        except Exception as rb_exc:
+                            logger.warning(
+                                "Best-effort REJECT consensus_verdict overwrite"
+                                " failed for %s: %s",
+                                v_uri,
+                                rb_exc,
+                            )
+            return (False, err_msg)
 
     def is_promotion_commit_round(self, server_round: int) -> bool:
         """Returns True when server_round is the final server-driven promotion-sync round."""
@@ -909,26 +1132,36 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         client_manager: fl.server.client_manager.ClientManager,
     ) -> List[Tuple[ClientProxy, fl.common.FitIns]]:
         if self.is_promotion_commit_round(server_round):
+            target_round = int(self.num_training_rounds or max(server_round - 1, 1))
+            target_verdict = str(
+                self._round_verdicts.get(target_round, "REJECT")
+            ).upper()
             logger.info(
                 "[ConsensusCommit] Skipping fit on promotion-sync round %d"
-                " (training rounds=%d, last_global_verdict=%s).",
+                " (training rounds=%d, target_round=%d, target_verdict=%s).",
                 server_round,
                 self.num_training_rounds,
-                self.last_global_verdict,
+                target_round,
+                target_verdict,
             )
             return []
+        prev_round = int(server_round - 1)
+        prev_verdict = (
+            str(self._round_verdicts.get(prev_round, "REJECT")).upper()
+            if prev_round >= 1
+            else self.last_global_verdict
+        )
         effective_params = (
             ndarrays_to_parameters(self._last_promoted_global)
-            if self.last_global_verdict == "REJECT"
-            and self._last_promoted_global is not None
+            if prev_verdict == "REJECT" and self._last_promoted_global is not None
             else parameters
         )
         client_instructions = super().configure_fit(
             server_round, effective_params, client_manager
         )
         for _, fit_ins in client_instructions:
-            fit_ins.config["prev_round_global_verdict"] = self.last_global_verdict
-            fit_ins.config["prev_round_consensus_round"] = int(server_round - 1)
+            fit_ins.config["prev_round_global_verdict"] = prev_verdict
+            fit_ins.config["prev_round_consensus_round"] = prev_round
             fit_ins.config["gcs_bucket_prefix"] = self.gcs_bucket_prefix
             if self.flwr_run_id:
                 fit_ins.config["flwr_run_id"] = self.flwr_run_id
@@ -942,14 +1175,20 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
     ) -> List[Tuple[ClientProxy, fl.common.EvaluateIns]]:
         if self.is_promotion_commit_round(server_round):
             target_round = int(self.num_training_rounds or max(server_round - 1, 1))
-            verdict = (
-                "PROMOTE"
-                if str(self.last_global_verdict).upper() == "PROMOTE"
-                else "REJECT"
+            # Resolve commit verdict strictly from target_round's own aggregate_evaluate
+            # record (fail-closed to REJECT if target_round's evaluation was skipped).
+            round_verdict = str(
+                self._round_verdicts.get(target_round, "REJECT")
+            ).upper()
+            verdict = "PROMOTE" if round_verdict == "PROMOTE" else "REJECT"
+            round_passed, round_rejected = self._round_stores.get(
+                target_round, ([], [])
             )
             commit_params = (
                 ndarrays_to_parameters(self._last_promoted_global)
-                if verdict == "PROMOTE" and self._last_promoted_global is not None
+                if verdict == "PROMOTE"
+                and self._last_promoted_round == target_round
+                and self._last_promoted_global is not None
                 else parameters
             )
             base_cfg: Dict[str, Scalar] = (
@@ -982,10 +1221,8 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 eval_ins.config["global_consensus_verdict"] = verdict
                 eval_ins.config["prev_round_global_verdict"] = verdict
                 eval_ins.config["prev_round_consensus_round"] = target_round
-                eval_ins.config["stores_passed"] = ",".join(self._last_stores_passed)
-                eval_ins.config["stores_rejected"] = ",".join(
-                    self._last_stores_rejected
-                )
+                eval_ins.config["stores_passed"] = ",".join(round_passed)
+                eval_ins.config["stores_rejected"] = ",".join(round_rejected)
                 eval_ins.config["gcs_bucket_prefix"] = self.gcs_bucket_prefix
                 if self.flwr_run_id:
                     eval_ins.config["flwr_run_id"] = self.flwr_run_id
@@ -997,19 +1234,25 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 len(client_instructions),
                 target_round,
                 verdict,
-                self._last_stores_passed,
-                self._last_stores_rejected,
+                round_passed,
+                round_rejected,
             )
             return client_instructions
 
+        prev_round = int(server_round - 1)
+        prev_verdict = (
+            str(self._round_verdicts.get(prev_round, "REJECT")).upper()
+            if prev_round >= 1
+            else self.last_global_verdict
+        )
         client_instructions = super().configure_evaluate(
             server_round, parameters, client_manager
         )
         for _, eval_ins in client_instructions:
             eval_ins.config["evaluation_phase"] = "canary_stage"
             eval_ins.config["promote_only"] = False
-            eval_ins.config["prev_round_global_verdict"] = self.last_global_verdict
-            eval_ins.config["prev_round_consensus_round"] = int(server_round - 1)
+            eval_ins.config["prev_round_global_verdict"] = prev_verdict
+            eval_ins.config["prev_round_consensus_round"] = prev_round
             eval_ins.config["gcs_bucket_prefix"] = self.gcs_bucket_prefix
             if self.flwr_run_id:
                 eval_ins.config["flwr_run_id"] = self.flwr_run_id
@@ -1506,6 +1749,10 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
     ) -> Tuple[Optional[float], Dict[str, Scalar]]:
         if self.is_promotion_commit_round(server_round):
             target_round = int(self.num_training_rounds or max(server_round - 1, 1))
+            round_verdict = str(
+                self._round_verdicts.get(target_round, "REJECT")
+            ).upper()
+            commit_verdict = "PROMOTE" if round_verdict == "PROMOTE" else "REJECT"
             confirmed_stores = []
             for client_proxy, eval_res in results:
                 m = eval_res.metrics or {}
@@ -1523,7 +1770,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 )
             unique_confirmed = set(confirmed_stores)
             committed_all = (
-                str(self.last_global_verdict).upper() == "PROMOTE"
+                commit_verdict == "PROMOTE"
                 and len(failures) == 0
                 and len(unique_confirmed) == len(confirmed_stores)
                 and len(unique_confirmed) >= max(int(self.min_evaluate_clients), 1)
@@ -1533,16 +1780,29 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     for _, r in results
                 )
             )
+            publish_error = ""
+            if committed_all:
+                pub_ok, pub_err = self._publish_promoted_aliases(target_round)
+                if not pub_ok:
+                    committed_all = False
+                    commit_verdict = "REJECT"
+                    publish_error = pub_err
+                    self._round_verdicts[target_round] = "REJECT"
+                    self.last_global_verdict = "REJECT"
+            final_verdict = "PROMOTE" if committed_all else "REJECT"
+            ret_metrics: Dict[str, Scalar] = {
+                "verdict": final_verdict,
+                "evaluation_phase": "promote_commit",
+                "target_round": target_round,
+                "promotion_committed": 1 if committed_all else 0,
+                "stores_confirmed": len(unique_confirmed),
+                "failures": len(failures),
+            }
+            if publish_error:
+                ret_metrics["publish_error"] = publish_error
             return (
-                0.0 if str(self.last_global_verdict).upper() == "PROMOTE" else 1.0,
-                {
-                    "verdict": self.last_global_verdict,
-                    "evaluation_phase": "promote_commit",
-                    "target_round": target_round,
-                    "promotion_committed": 1 if committed_all else 0,
-                    "stores_confirmed": len(unique_confirmed),
-                    "failures": len(failures),
-                },
+                0.0 if committed_all else 1.0,
+                ret_metrics,
             )
         loss_aggregated, metrics_aggregated = super().aggregate_evaluate(
             server_round, results, failures
@@ -1555,7 +1815,18 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         all_passed = len(failures) == 0
         for client_proxy, eval_res in results:
             m = eval_res.metrics or {}
-            c_pass = int(m.get("canary_pass", m.get("canary_passed", 0)))
+            raw_c_pass = m.get("canary_pass", m.get("canary_passed", 0))
+            if isinstance(raw_c_pass, bool):
+                c_pass = 1 if raw_c_pass else 0
+            elif isinstance(raw_c_pass, int):
+                c_pass = raw_c_pass
+            elif isinstance(raw_c_pass, float):
+                c_pass = int(raw_c_pass) if raw_c_pass.is_integer() else 0
+            else:
+                try:
+                    c_pass = int(str(raw_c_pass).strip())
+                except (TypeError, ValueError):
+                    c_pass = 0
             sid = str(m.get("store_id", client_proxy.cid)).strip() or str(
                 client_proxy.cid
             )
@@ -1564,7 +1835,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 all_passed = False
             else:
                 seen_store_ids.add(sid)
-            if c_pass == 0:
+            if c_pass != 1:
                 all_passed = False
             raw_faith = m.get("faithfulness_score", m.get("mean_faithfulness", 0.0))
             try:
@@ -1613,7 +1884,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             {rec["store_id"] for rec in canary_records if rec["canary_pass"] == 1}
         )
         stores_rejected = sorted(
-            {rec["store_id"] for rec in canary_records if rec["canary_pass"] == 0}
+            {rec["store_id"] for rec in canary_records if rec["canary_pass"] != 1}
         )
         if duplicate_store_ids:
             logger.error(
@@ -1630,58 +1901,34 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         canary_path = os.path.join(ckpt_dir, "canary.json")
         consensus_path = os.path.join(ckpt_dir, "consensus_verdict.json")
         gcs_round_prefix = f"{self.gcs_bucket_prefix}/round-{server_round}"
+        gcs_promoted_prefix = f"{self.gcs_bucket_prefix}/promoted"
         pending = self._pending_round_artifacts.get(server_round)
         publish_error = ""
+        # In server-driven commit mode (num_training_rounds is set), defer
+        # GCS promoted/ and adapters/global/v1.0-federated/ publication until
+        # the final promote_commit round confirms all edge stores committed.
+        defer_promoted_aliases = self.num_training_rounds is not None
 
-        def _write_local_verdict_files(
-            verdict_str: str, passed_bool: bool, err_msg: str = ""
-        ) -> None:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            c_payload: Dict[str, Any] = {
-                "flwr_run_id": self.flwr_run_id,
-                "aggregation_session_id": self.aggregation_session_id,
-                "run_id": self.run_id,
-                "round": server_round,
-                "all_passed": bool(passed_bool),
-                "verdict": verdict_str,
-                "stores_passed": stores_passed,
-                "stores_rejected": stores_rejected,
-                "duplicate_store_ids": duplicate_store_ids,
-                "nodes": canary_records,
-                "timestamp": now_iso,
-            }
-            v_payload: Dict[str, Any] = {
-                "flwr_run_id": self.flwr_run_id,
-                "aggregation_session_id": self.aggregation_session_id,
-                "run_id": self.run_id,
-                "round": int(server_round),
-                "verdict": verdict_str,
-                "all_passed": bool(passed_bool),
-                "stores_passed": stores_passed,
-                "stores_rejected": stores_rejected,
-                "duplicate_store_ids": duplicate_store_ids,
-                "num_stores_evaluated": len(seen_store_ids),
-                "min_evaluate_clients": int(self.min_evaluate_clients),
-                "nodes": canary_records,
-                "timestamp": now_iso,
-            }
-            if err_msg:
-                c_payload["publish_error"] = err_msg
-                v_payload["publish_error"] = err_msg
-            with open(canary_path, "w", encoding="utf-8") as f:
-                json.dump(c_payload, f, indent=2)
-            with open(consensus_path, "w", encoding="utf-8") as f:
-                json.dump(v_payload, f, indent=2)
-
-        # Fail-closed publication: commit PROMOTE only AFTER all GCS uploads succeed.
+        # Fail-closed publication order: upload ALL weights, configs, metadata,
+        # and canary.json FIRST, then upload consensus_verdict.json LAST.
+        uploaded_metadata_uris: List[str] = []
+        uploaded_canary_uris: List[str] = []
+        uploaded_verdict_uris: List[str] = []
         if all_passed:
-            _write_local_verdict_files("PROMOTE", True)
-            gcs_promoted_prefix = f"{self.gcs_bucket_prefix}/promoted"
+            self._write_local_verdict_files(
+                canary_path=canary_path,
+                consensus_path=consensus_path,
+                server_round=server_round,
+                verdict_str="PROMOTE",
+                passed_bool=True,
+                stores_passed=stores_passed,
+                stores_rejected=stores_rejected,
+                duplicate_store_ids=duplicate_store_ids,
+                canary_records=canary_records,
+                num_stores_evaluated=len(seen_store_ids),
+            )
             try:
-                upload_file_to_gcs(
-                    consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"
-                )
-                upload_file_to_gcs(canary_path, f"{gcs_round_prefix}/canary.json")
+                # 1. Upload round-N weights, configs, metadata, and canary BEFORE verdict.
                 if pending:
                     pending["metadata"]["status"] = "promoted"
                     pending["metadata"]["canary_verdict"] = "PROMOTE"
@@ -1695,22 +1942,6 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                         pending["npz_alias"],
                         f"{gcs_round_prefix}/round-{server_round}-lora_b.npz",
                     )
-                    upload_file_to_gcs(
-                        pending["metadata_path"], f"{gcs_round_prefix}/metadata.json"
-                    )
-                    upload_file_to_gcs(
-                        pending["npz_primary"],
-                        f"{gcs_promoted_prefix}/lora_b_aggregated.npz",
-                    )
-                    upload_file_to_gcs(
-                        pending["metadata_path"], f"{gcs_promoted_prefix}/metadata.json"
-                    )
-                    upload_file_to_gcs(
-                        canary_path, f"{gcs_promoted_prefix}/canary.json"
-                    )
-                    upload_file_to_gcs(
-                        consensus_path, f"{gcs_promoted_prefix}/consensus_verdict.json"
-                    )
                     if pending.get("safetensors_path") and pending.get(
                         "adapter_cfg_path"
                     ):
@@ -1722,6 +1953,24 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                             pending["adapter_cfg_path"],
                             f"{gcs_round_prefix}/adapter_config.json",
                         )
+                    round_meta_uri = f"{gcs_round_prefix}/metadata.json"
+                    upload_file_to_gcs(pending["metadata_path"], round_meta_uri)
+                    uploaded_metadata_uris.append(round_meta_uri)
+                round_canary_uri = f"{gcs_round_prefix}/canary.json"
+                upload_file_to_gcs(canary_path, round_canary_uri)
+                uploaded_canary_uris.append(round_canary_uri)
+
+                # 2. Legacy direct mode (num_training_rounds is None): also stage
+                #    promoted/ and global_adapter_gcs_prefix weights/metadata/canary
+                #    BEFORE uploading any consensus_verdict.json.
+                if not defer_promoted_aliases and pending:
+                    upload_file_to_gcs(
+                        pending["npz_primary"],
+                        f"{gcs_promoted_prefix}/lora_b_aggregated.npz",
+                    )
+                    if pending.get("safetensors_path") and pending.get(
+                        "adapter_cfg_path"
+                    ):
                         upload_file_to_gcs(
                             pending["safetensors_path"],
                             f"{gcs_promoted_prefix}/adapter_model.safetensors",
@@ -1730,6 +1979,16 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                             pending["adapter_cfg_path"],
                             f"{gcs_promoted_prefix}/adapter_config.json",
                         )
+                    promoted_meta_uri = f"{gcs_promoted_prefix}/metadata.json"
+                    upload_file_to_gcs(pending["metadata_path"], promoted_meta_uri)
+                    uploaded_metadata_uris.append(promoted_meta_uri)
+                    promoted_canary_uri = f"{gcs_promoted_prefix}/canary.json"
+                    upload_file_to_gcs(canary_path, promoted_canary_uri)
+                    uploaded_canary_uris.append(promoted_canary_uri)
+
+                    if pending.get("safetensors_path") and pending.get(
+                        "adapter_cfg_path"
+                    ):
                         upload_file_to_gcs(
                             pending["safetensors_path"],
                             f"{self.global_adapter_gcs_prefix}/adapter_model.safetensors",
@@ -1738,26 +1997,52 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                             pending["adapter_cfg_path"],
                             f"{self.global_adapter_gcs_prefix}/adapter_config.json",
                         )
-                    upload_file_to_gcs(
-                        pending["metadata_path"],
-                        f"{self.global_adapter_gcs_prefix}/metadata.json",
+                    global_meta_uri = f"{self.global_adapter_gcs_prefix}/metadata.json"
+                    upload_file_to_gcs(pending["metadata_path"], global_meta_uri)
+                    uploaded_metadata_uris.append(global_meta_uri)
+                    global_canary_uri = f"{self.global_adapter_gcs_prefix}/canary.json"
+                    upload_file_to_gcs(canary_path, global_canary_uri)
+                    uploaded_canary_uris.append(global_canary_uri)
+
+                # 3. Single final commit step: upload consensus_verdict.json LAST.
+                round_verdict_uri = f"{gcs_round_prefix}/consensus_verdict.json"
+                upload_file_to_gcs(consensus_path, round_verdict_uri)
+                uploaded_verdict_uris.append(round_verdict_uri)
+                if not defer_promoted_aliases and pending:
+                    promoted_verdict_uri = (
+                        f"{gcs_promoted_prefix}/consensus_verdict.json"
                     )
-                    upload_file_to_gcs(
-                        canary_path, f"{self.global_adapter_gcs_prefix}/canary.json"
+                    upload_file_to_gcs(consensus_path, promoted_verdict_uri)
+                    uploaded_verdict_uris.append(promoted_verdict_uri)
+                    global_verdict_uri = (
+                        f"{self.global_adapter_gcs_prefix}/consensus_verdict.json"
                     )
-                    upload_file_to_gcs(
-                        consensus_path,
-                        f"{self.global_adapter_gcs_prefix}/consensus_verdict.json",
+                    upload_file_to_gcs(consensus_path, global_verdict_uri)
+                    uploaded_verdict_uris.append(global_verdict_uri)
+
+                if defer_promoted_aliases:
+                    logger.info(
+                        "Round %d Canary Gate PASSED (verdict=PROMOTE,"
+                        " stores_passed=%s): published round artifacts to %s/"
+                        " (deferring %s/ and %s/ until final promote_commit"
+                        " confirmation).",
+                        server_round,
+                        stores_passed,
+                        gcs_round_prefix,
+                        gcs_promoted_prefix,
+                        self.global_adapter_gcs_prefix,
                     )
-                logger.info(
-                    "Round %d Canary Gate PASSED (verdict=PROMOTE, stores_passed=%s):"
-                    " promoted candidate/ -> %s/, %s/, and %s/",
-                    server_round,
-                    stores_passed,
-                    gcs_round_prefix,
-                    gcs_promoted_prefix,
-                    self.global_adapter_gcs_prefix,
-                )
+                else:
+                    logger.info(
+                        "Round %d Canary Gate PASSED (verdict=PROMOTE,"
+                        " stores_passed=%s): promoted candidate/ -> %s/, %s/,"
+                        " and %s/",
+                        server_round,
+                        stores_passed,
+                        gcs_round_prefix,
+                        gcs_promoted_prefix,
+                        self.global_adapter_gcs_prefix,
+                    )
             except Exception as exc:
                 publish_error = str(exc)
                 all_passed = False
@@ -1766,20 +2051,82 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     pending["metadata"]["canary_verdict"] = "REJECT"
                     with open(pending["metadata_path"], "w", encoding="utf-8") as f:
                         json.dump(pending["metadata"], f, indent=2)
-                _write_local_verdict_files("REJECT", False, err_msg=publish_error)
+                self._write_local_verdict_files(
+                    canary_path=canary_path,
+                    consensus_path=consensus_path,
+                    server_round=server_round,
+                    verdict_str="REJECT",
+                    passed_bool=False,
+                    stores_passed=stores_passed,
+                    stores_rejected=stores_rejected,
+                    duplicate_store_ids=duplicate_store_ids,
+                    canary_records=canary_records,
+                    num_stores_evaluated=len(seen_store_ids),
+                    err_msg=publish_error,
+                )
                 logger.error(
                     "Fail-closed: GCS publication failed for round %d (%s);"
                     " flipping verdict to REJECT.",
                     server_round,
                     publish_error,
                 )
+                # Best-effort fail-closed overwrite so zero PROMOTE verdict or
+                # promoted metadata remains in GCS after a mid-sequence failure.
+                if pending:
+                    for meta_uri in dict.fromkeys(uploaded_metadata_uris):
+                        try:
+                            upload_file_to_gcs(pending["metadata_path"], meta_uri)
+                        except Exception as rb_exc:
+                            logger.warning(
+                                "Best-effort REJECT metadata overwrite failed for %s: %s",
+                                meta_uri,
+                                rb_exc,
+                            )
+                for can_uri in dict.fromkeys(uploaded_canary_uris):
+                    try:
+                        upload_file_to_gcs(canary_path, can_uri)
+                    except Exception as rb_exc:
+                        logger.warning(
+                            "Best-effort REJECT canary overwrite failed for %s: %s",
+                            can_uri,
+                            rb_exc,
+                        )
+                verdict_rollback_uris = list(
+                    dict.fromkeys(
+                        [
+                            f"{gcs_round_prefix}/consensus_verdict.json",
+                            *uploaded_verdict_uris,
+                        ]
+                    )
+                )
+                for v_uri in verdict_rollback_uris:
+                    try:
+                        upload_file_to_gcs(consensus_path, v_uri)
+                    except Exception as rb_exc:
+                        logger.warning(
+                            "Best-effort REJECT consensus_verdict overwrite"
+                            " failed for %s: %s",
+                            v_uri,
+                            rb_exc,
+                        )
         else:
-            _write_local_verdict_files("REJECT", False)
+            self._write_local_verdict_files(
+                canary_path=canary_path,
+                consensus_path=consensus_path,
+                server_round=server_round,
+                verdict_str="REJECT",
+                passed_bool=False,
+                stores_passed=stores_passed,
+                stores_rejected=stores_rejected,
+                duplicate_store_ids=duplicate_store_ids,
+                canary_records=canary_records,
+                num_stores_evaluated=len(seen_store_ids),
+            )
             try:
+                upload_file_to_gcs(canary_path, f"{gcs_round_prefix}/canary.json")
                 upload_file_to_gcs(
                     consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"
                 )
-                upload_file_to_gcs(canary_path, f"{gcs_round_prefix}/canary.json")
             except Exception as exc:
                 logger.warning(
                     "Could not upload REJECT consensus_verdict.json for round %d to %s: %s",
@@ -1793,6 +2140,17 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         self._last_stores_passed = list(stores_passed)
         self._last_stores_rejected = list(stores_rejected)
         self._round_verdicts[server_round] = verdict
+        self._round_stores[server_round] = (list(stores_passed), list(stores_rejected))
+        self._round_verdict_context[server_round] = {
+            "canary_path": canary_path,
+            "consensus_path": consensus_path,
+            "gcs_round_prefix": gcs_round_prefix,
+            "stores_passed": list(stores_passed),
+            "stores_rejected": list(stores_rejected),
+            "duplicate_store_ids": list(duplicate_store_ids),
+            "canary_records": list(canary_records),
+            "num_stores_evaluated": len(seen_store_ids),
+        }
 
         if all_passed:
             self._last_promoted_round = int(server_round)
