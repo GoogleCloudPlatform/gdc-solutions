@@ -216,8 +216,12 @@ run_flwr_cmd() {
   # Tier 1: Local flwr CLI if installed and superlink is port-forwarded (127.0.0.1:19093)
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 > /dev/null 2>&1 &
-      PF_PIDS+=("$!")
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 < /dev/null > /dev/null 2>&1 &
+      if command -v _record_k8s_pf_pid > /dev/null 2>&1; then
+        _record_k8s_pf_pid "$!"
+      else
+        PF_PIDS+=("$!")
+      fi
       sleep 2
     fi
     if timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
@@ -259,7 +263,7 @@ run_flwr_cmd() {
           pod_args+=("${flwr_arg}")
         fi
       done
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec "${gke_pod}" -- bash -c "cd /tmp/fed-lora && flwr run . gke-superlink ${pod_args[*]}"
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec "${gke_pod}" -- bash -c 'cd /tmp/fed-lora && flwr run . gke-superlink "$@"' _ "${pod_args[@]}"
       return 0
     elif [[ ${flwr_subcmd} == "supernode" ]]; then
       kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator exec "${gke_pod}" -- flwr supernode "$@"

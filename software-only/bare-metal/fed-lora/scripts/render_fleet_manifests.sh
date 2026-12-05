@@ -48,6 +48,29 @@ if [[ ${CHECK_ONLY} == "false" ]]; then
   "${SOLUTION_ROOT}/fleet-package/render.sh"
 fi
 
+PRETTIER_ARGS=()
+if [[ -n ${PRETTIER:-} ]]; then
+  read -r -a PRETTIER_ARGS <<< "${PRETTIER}"
+  if ! command -v "${PRETTIER_ARGS[0]}" > /dev/null 2>&1 && [[ ! -x ${PRETTIER_ARGS[0]} ]]; then
+    echo "[FAIL] Configured PRETTIER executable not found: ${PRETTIER_ARGS[0]}" >&2
+    exit 1
+  fi
+elif [[ -x "${REPO_ROOT}/node_modules/.bin/prettier" ]]; then
+  PRETTIER_ARGS=("${REPO_ROOT}/node_modules/.bin/prettier")
+elif [[ -x "${REPO_ROOT}/.devcontainer/dependencies/node_modules/.bin/prettier" ]]; then
+  PRETTIER_ARGS=("${REPO_ROOT}/.devcontainer/dependencies/node_modules/.bin/prettier")
+elif [[ -x "${HOME}/.cache/gdc-solutions-ci/node_modules/.bin/prettier" ]]; then
+  PRETTIER_ARGS=("${HOME}/.cache/gdc-solutions-ci/node_modules/.bin/prettier" "--no-config" "--prose-wrap" "always")
+elif command -v prettier > /dev/null 2>&1; then
+  PRETTIER_ARGS=("prettier" "--no-config" "--prose-wrap" "always")
+fi
+
+if [[ ${CHECK_ONLY} == "true" && ${#PRETTIER_ARGS[@]} -eq 0 ]]; then
+  echo "[FAIL] Prettier not found; cannot verify formatting parity against Prettier-formatted fleet-package/environments/*/manifests.yaml." >&2
+  echo "       Install prettier (or set PRETTIER=/path/to/prettier) and re-run '$0 --check'." >&2
+  exit 1
+fi
+
 ENVIRONMENTS=("store-1" "store-2" "central-aggregator")
 DRIFT_COUNT=0
 
@@ -82,15 +105,8 @@ EOF
     kubectl --kubeconfig=/dev/null kustomize "${overlay_dir}"
   } > "${rendered_tmp}"
 
-  if [[ -n ${PRETTIER:-} ]]; then
-    read -r -a PRETTIER_CMD <<< "${PRETTIER}"
-    "${PRETTIER_CMD[@]}" --write "${rendered_tmp}" > /dev/null
-  elif [[ -x "${REPO_ROOT}/node_modules/.bin/prettier" ]]; then
-    "${REPO_ROOT}/node_modules/.bin/prettier" --write "${rendered_tmp}" > /dev/null
-  elif [[ -x "${REPO_ROOT}/.devcontainer/dependencies/node_modules/.bin/prettier" ]]; then
-    "${REPO_ROOT}/.devcontainer/dependencies/node_modules/.bin/prettier" --write "${rendered_tmp}" > /dev/null
-  elif [[ -x "${HOME}/.cache/gdc-solutions-ci/node_modules/.bin/prettier" ]]; then
-    "${HOME}/.cache/gdc-solutions-ci/node_modules/.bin/prettier" --no-config --prose-wrap always --write "${rendered_tmp}" > /dev/null
+  if [[ ${#PRETTIER_ARGS[@]} -gt 0 ]]; then
+    "${PRETTIER_ARGS[@]}" --write "${rendered_tmp}" > /dev/null
   fi
 
   if [[ ! -f ${target_manifest} ]]; then

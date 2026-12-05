@@ -147,8 +147,12 @@ fi
 # Ensure SuperLink loopback Control API port-forward is active on 127.0.0.1:19093
 if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
   log_info "Starting kubectl port-forward to Central GKE SuperLink loopback ControlAPI (127.0.0.1:19093 -> deploy/flwr-superlink:9093)..."
-  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 > /dev/null 2>&1 &
-  PF_PIDS+=("$!")
+  kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 < /dev/null > /dev/null 2>&1 &
+  if command -v _record_k8s_pf_pid > /dev/null 2>&1; then
+    _record_k8s_pf_pid "$!"
+  else
+    PF_PIDS+=("$!")
+  fi
   sleep 2
 fi
 
@@ -267,13 +271,21 @@ log_info "Verifying post-federation 14-probe C1-C6 Canary Suite on Store 1 (loca
 Store1Url="http://127.0.0.1:18081"
 Store2Url="http://127.0.0.1:18082"
 if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/18081" 2> /dev/null; then
-  kubectl --context="${STORE1_CONTEXT}" -n fed-lora-poc port-forward svc/vllm-service 18081:8000 > /dev/null 2>&1 &
-  PF_PIDS+=("$!")
+  kubectl --context="${STORE1_CONTEXT}" -n fed-lora-poc port-forward svc/vllm-service 18081:8000 < /dev/null > /dev/null 2>&1 &
+  if command -v _record_k8s_pf_pid > /dev/null 2>&1; then
+    _record_k8s_pf_pid "$!"
+  else
+    PF_PIDS+=("$!")
+  fi
   sleep 2
 fi
 if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/18082" 2> /dev/null; then
-  kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc port-forward svc/vllm-service 18082:8000 > /dev/null 2>&1 &
-  PF_PIDS+=("$!")
+  kubectl --context="${STORE2_CONTEXT}" -n fed-lora-poc port-forward svc/vllm-service 18082:8000 < /dev/null > /dev/null 2>&1 &
+  if command -v _record_k8s_pf_pid > /dev/null 2>&1; then
+    _record_k8s_pf_pid "$!"
+  else
+    PF_PIDS+=("$!")
+  fi
   sleep 2
 fi
 

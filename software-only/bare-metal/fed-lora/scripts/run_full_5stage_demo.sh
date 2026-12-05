@@ -411,7 +411,7 @@ if [[ ${TARGET_STAGE} -eq 6 || ${INCLUDE_STAGE6} == "true" ]]; then
   echo -e "${BOLD}Architectural Context:${NC}"
   echo "• Stage 6A (Multi-Round FL Convergence): Executes 3-round iterative Federated LoRA + FedProx (mu=0.35)"
   echo "  + Temperature-Scaled KL (T=2.0, alpha=0.5) with Cross-Subspace Residual Projection (gamma=0.85),"
-  echo "  Federation-Wide Consensus Gate, and Lazy Zero-GPU Evaluation to achieve 14/14 (100%) Canary Promotion."
+  echo "  Federation-Wide Consensus Gate, and Lazy Zero-GPU Evaluation for full Canary Promotion."
   echo "• Stage 6B (Dynamic .fab Code Delivery): Bumps pyproject.toml (1.0.0 -> 1.1.0), builds a ~39 KB .fab"
   echo "  bundle, and streams it over gRPC with zero container rebuilds and zero Kubernetes pod restarts."
   echo ""
@@ -424,7 +424,7 @@ if [[ ${TARGET_STAGE} -eq 6 || ${INCLUDE_STAGE6} == "true" ]]; then
     "${SCRIPT_DIR}/run_multiround_fl_demo.sh"
     "${SCRIPT_DIR}/run_stage6_fab_showcase.sh"
   fi
-  record_transcript "Stage 6: Post-Batch-2 Multi-Round FL Convergence & Dynamic .fab Showcase" "Executed 3-Round Multi-Round FL Convergence (14/14 Canary Gate) and Dynamic .fab Showcase (1.0.0 -> 1.1.0 -> 1.0.0, 0 pod restarts)."
+  record_transcript "Stage 6: Post-Batch-2 Multi-Round FL Convergence & Dynamic .fab Showcase" "Executed 3-Round Multi-Round FL Convergence (Canary Gate) and Dynamic .fab Showcase (1.0.0 -> 1.1.0 -> 1.0.0, 0 pod restarts)."
 fi
 
 echo ""

@@ -170,8 +170,12 @@ query_vllm_models() {
     pf_port="18082"
   fi
   if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/${pf_port}" 2> /dev/null; then
-    kubectl --context="${target_ctx}" -n fed-lora-poc port-forward svc/vllm-service "${pf_port}:8000" > /dev/null 2>&1 &
-    PF_PIDS+=("$!")
+    kubectl --context="${target_ctx}" -n fed-lora-poc port-forward svc/vllm-service "${pf_port}:8000" < /dev/null > /dev/null 2>&1 &
+    if command -v _record_k8s_pf_pid > /dev/null 2>&1; then
+      _record_k8s_pf_pid "$!"
+    else
+      PF_PIDS+=("$!")
+    fi
     sleep 2
   fi
   if response=$(curl -s --connect-timeout 3 "http://127.0.0.1:${pf_port}/v1/models" 2> /dev/null) && [[ ${response} =~ ${BASE_MODEL_ID} ]]; then
@@ -400,8 +404,12 @@ else
   nodes_output=""
   if command -v flwr > /dev/null 2>&1; then
     if ! timeout 1 bash -c "</dev/tcp/127.0.0.1/19093" 2> /dev/null; then
-      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 > /dev/null 2>&1 &
-      PF_PIDS+=("$!")
+      kubectl --context="${GKE_CONTEXT}" -n fed-lora-aggregator port-forward deploy/flwr-superlink 19093:9093 < /dev/null > /dev/null 2>&1 &
+      if command -v _record_k8s_pf_pid > /dev/null 2>&1; then
+        _record_k8s_pf_pid "$!"
+      else
+        PF_PIDS+=("$!")
+      fi
       sleep 2
     fi
     nodes_output=$(flwr supernode list gke-superlink 2> /dev/null || true)
