@@ -242,12 +242,15 @@ The numbered callouts trace platform rollout and one federated round:
 5. **Canary quarantine and consensus (5):** ServerApp stages candidates in
    `checkpoints/candidate/round-N/` without altering serving. Edge nodes write
    detailed canary reports locally and send only aggregate counts and ratios.
-   Unanimous unique-node consensus publishes `checkpoints/promoted/` and
-   `checkpoints/round-N/`, failing closed on publish or quorum errors while
-   preserving committed adapters.
-6. **Promotion and live hot-swap (6a–6b):** A promotion-sync round dispatches
-   the verdict to all edge clusters, which commit the adapter on `/mnt/models`
-   and perform a sub-second hot-swap in vLLM (8000). See
+   Unanimous unique-node consensus uploads the round artifacts to
+   `checkpoints/round-N/` with the verdict written last, failing closed on
+   publish or quorum errors while preserving committed adapters.
+6. **Promotion and live hot-swap (6a–6b):** After the final training round, a
+   promotion-sync round dispatches that round's verdict to all edge clusters.
+   Edge nodes commit the approved adapter on `/mnt/models` and perform a
+   sub-second hot-swap in vLLM (8000). Only after all edge clusters confirm
+   commit does ServerApp publish the promoted aliases (`checkpoints/promoted/`
+   and `adapters/global/v1.0-federated/`). See
    [Example Flower app and algorithm parameters](docs/user-guide.md#example-flower-app-and-algorithm-parameters)
    in the SUG.
 

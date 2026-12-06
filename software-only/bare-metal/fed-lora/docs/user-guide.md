@@ -466,14 +466,16 @@ Verify the expected federated verdict across all three planes:
 - **Subspace merge and fail-closed consensus:** `ServerApp` merges `lora_B` via
   `FedLoRAStrategy` (aliased as `SubspaceFedLoraStrategy`, example
   `residual-gamma=0.85`) and collects aggregate in-round `canary_stage` counts
-  over Flower gRPC. When every unique edge cluster passes Pass-1 probes and
-  Cloud Storage uploads succeed, `ServerApp` commits `PROMOTE` to
-  `checkpoints/round-1/` and `checkpoints/promoted/`, then dispatches a
-  `promote_commit` round (`N+1`).
-- **Runtime LoRA hot-swap:** On `promote_commit`
+  over Flower gRPC. When every unique edge cluster passes Pass-1 probes,
+  `ServerApp` uploads `checkpoints/round-1/` artifacts (writing
+  `consensus_verdict.json` last), then dispatches the `promote_commit` round
+  (`N+1`).
+- **Runtime LoRA hot-swap and deferred alias publish:** On `promote_commit`
   (`consensus_source=server_consensus_config`), edge `vllm-gemma4` servers
   hot-swap `store-fed-lora-promoted` on TCP `8000` (`vLLM` `/v1/models`) with
-  zero restarts and zero edge Cloud Storage writes.
+  zero restarts and zero edge Cloud Storage writes. Only after all edge clusters
+  confirm commit does `ServerApp` publish `checkpoints/promoted/` and
+  `adapters/global/v1.0-federated/`.
 
 2. [Workstation] Verify Cloud Storage checkpoint promotion under
    `checkpoints/round-1/` and `adapters/global/v1.0-federated/`:
@@ -536,12 +538,16 @@ reference defaults listed in
   `lora_B` tensors. Round 1 runs thin-SVD projection (`subspace_resid`, example
   `residual-gamma=0.85`); Rounds 2+ merge per-round deltas (example
   `round2-gamma=0.56`).
-- **Two-phase fail-closed consensus:** Rounds `1..N` run `canary_stage`, writing
+- **Two-phase fail-closed consensus:** Rounds `1..N` run `canary_stage`, storing
   detailed probe reports locally under
-  `/mnt/models/canary-reports/round-<N>.json` and sending only aggregate counts
-  over Flower gRPC. `ServerApp` writes `consensus_verdict.json` and dispatches a
-  final `promote_commit` round (`N+1`) that hot-swaps live only on unanimous
-  `PROMOTE` across unique edge clusters.
+  `/mnt/models/canary-reports/round-<N>.json` and uploading per-round
+  `checkpoints/round-N/` artifacts with `consensus_verdict.json` last. The final
+  `promote_commit` round (`N+1`) commits strictly from the final target round's
+  verdict (`round-N`). If an earlier round passes but the final round rejects,
+  no candidate is promoted; edge clusters and `checkpoints/promoted/` keep the
+  previously committed adapter. Only after all edge clusters confirm
+  `promote_commit` does `ServerApp` publish `checkpoints/promoted/` and
+  `adapters/global/v1.0-federated/`.
 
 <!-- prettier-ignore -->
 > [!IMPORTANT]
@@ -889,23 +895,30 @@ never write checkpoints or receipts to `${GCS_BUCKET_URI}`:
   `/mnt/models/canary-reports/round-<N>.json` with redacted stderr logs.
   Intermediate rounds never hot-swap live; each edge cluster unloads the
   candidate and returns only aggregate counts and ratios over Flower gRPC.
-- **Central consensus verdict:** Under `require-global-consensus=true`,
-  `ServerApp.aggregate_evaluate` requires unanimous Pass-1 approval across
-  unique `store_id` responses meeting `min-clients` with zero client failures.
-  `ServerApp` commits `"verdict": "PROMOTE"` only after Cloud Storage uploads to
-  `round-N/` and `promoted/` succeed; any upload error fails closed to `REJECT`.
+- **Central consensus verdict (per-round artifacts):** Under
+  `require-global-consensus=true`, `ServerApp.aggregate_evaluate` requires
+  unanimous Pass-1 approval across unique `store_id` responses meeting
+  `min-clients` with zero client failures. `ServerApp` uploads
+  `checkpoints/round-N/` weights, metadata, and canary files first, writing
+  `consensus_verdict.json` last; any upload error fails closed to `REJECT`.
+  Publication of `checkpoints/promoted/` and `adapters/global/v1.0-federated/`
+  is deferred until the final commit round confirms.
 - **Phase 2, authoritative promotion sync (`promote_commit`, round `N+1`):**
-  After the `N` training rounds, `ServerApp` skips `fit()` and dispatches a
-  `promote_commit` round carrying `global_consensus_verdict`. Each edge cluster
-  logs `consensus_source=server_consensus_config` and performs the only live
-  hot-swap to `/mnt/models/store-fed-lora-promoted` on unanimous `PROMOTE`.
-- **Fail-closed reject and rollback:** If any edge cluster fails, duplicate
-  `store_id` values appear, Cloud Storage publication errors, or consensus times
-  out (`consensus_timeout_fail_closed`), `ServerApp` reverts to
-  `_last_promoted_global`. On `REJECT` or the next round's `fit()`, edge clients
-  clean only `store-fed-lora-candidate` (`rollback_unapproved_promotion()`) and
-  reload the last approved adapter; committed `store-fed-lora-promoted`
-  directories are never deleted.
+  After the `N` training rounds, `ServerApp` skips `fit()` and resolves the
+  commit verdict strictly from the final target round (`round-N`). On unanimous
+  `PROMOTE`, each edge cluster logs `consensus_source=server_consensus_config`
+  and hot-swaps `/mnt/models/store-fed-lora-promoted`. Once all unique edge
+  clusters confirm commit, `ServerApp` publishes `checkpoints/promoted/` and
+  `adapters/global/v1.0-federated/` (writing `consensus_verdict.json` last).
+- **Fail-closed reject, trailing-round rules, and rollback:** If an earlier
+  round passes `canary_stage` (`PROMOTE`) but the final target round rejects
+  (`REJECT`), the earlier candidate is discarded. Both `checkpoints/promoted/`
+  and live edge clusters retain the previously committed adapter. On any client
+  failure, duplicate `store_id`, Cloud Storage upload error, or timeout
+  (`consensus_timeout_fail_closed`), `ServerApp` fails closed. On `REJECT` or
+  the next round's `fit()`, edge clients clean only `store-fed-lora-candidate`
+  (`rollback_unapproved_promotion()`), never deleting committed
+  `store-fed-lora-promoted` directories.
 
 **Quality gating considerations:** Edge-local two-pass canary evaluation pairs
 authoritative deterministic probes with a zero-VRAM resident base-model judge
