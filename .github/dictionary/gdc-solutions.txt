@@ -87,6 +87,7 @@ cooldown
 coreutils
 crds
 creds
+crej
 ctxt
 cuda
 customresourcedefinition
@@ -482,6 +483,7 @@ userservice
 uvicorn
 vecs
 venvs
+verd
 verifyapikey
 vertexai
 virtualenv
