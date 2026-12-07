@@ -467,15 +467,16 @@ Verify the expected federated verdict across all three planes:
   `FedLoRAStrategy` (aliased as `SubspaceFedLoraStrategy`, example
   `residual-gamma=0.85`) and collects aggregate in-round `canary_stage` counts
   over Flower gRPC. When every unique edge cluster passes Pass-1 probes,
-  `ServerApp` uploads `checkpoints/round-1/` artifacts (writing
-  `consensus_verdict.json` last), then dispatches the `promote_commit` round
-  (`N+1`).
+  `ServerApp` uploads `checkpoints/round-1/` artifacts (pre-writing a `PENDING`
+  marker and writing `consensus_verdict.json` last), then dispatches
+  `promote_commit` (`N+1`).
 - **Runtime LoRA hot-swap and deferred alias publish:** On `promote_commit`
   (`consensus_source=server_consensus_config`), edge `vllm-gemma4` servers
   hot-swap `store-fed-lora-promoted` on TCP `8000` (`vLLM` `/v1/models`) with
-  zero restarts and zero edge Cloud Storage writes. Only after all edge clusters
-  confirm commit does `ServerApp` publish `checkpoints/promoted/` and
-  `adapters/global/v1.0-federated/`.
+  zero restarts and zero edge Cloud Storage writes. Once all expected edge
+  clusters confirm commit, the round stays `PROMOTE` while `ServerApp` publishes
+  `checkpoints/promoted/` and `adapters/global/v1.0-federated/` with bounded
+  retries.
 
 2. [Workstation] Verify Cloud Storage checkpoint promotion under
    `checkpoints/round-1/` and `adapters/global/v1.0-federated/`:
@@ -538,16 +539,14 @@ reference defaults listed in
   `lora_B` tensors. Round 1 runs thin-SVD projection (`subspace_resid`, example
   `residual-gamma=0.85`); Rounds 2+ merge per-round deltas (example
   `round2-gamma=0.56`).
-- **Two-phase fail-closed consensus:** Rounds `1..N` run `canary_stage`, storing
-  detailed probe reports locally under
-  `/mnt/models/canary-reports/round-<N>.json` and uploading per-round
-  `checkpoints/round-N/` artifacts with `consensus_verdict.json` last. The final
-  `promote_commit` round (`N+1`) commits strictly from the final target round's
-  verdict (`round-N`). If an earlier round passes but the final round rejects,
-  no candidate is promoted; edge clusters and `checkpoints/promoted/` keep the
-  previously committed adapter. Only after all edge clusters confirm
-  `promote_commit` does `ServerApp` publish `checkpoints/promoted/` and
-  `adapters/global/v1.0-federated/`.
+- **Two-phase consensus:** Rounds `1..N` run `canary_stage` (local reports under
+  `/mnt/models/canary-reports/round-<N>.json`) and upload `checkpoints/round-N/`
+  with `PENDING` first and `consensus_verdict.json` last. `promote_commit`
+  (`N+1`) commits strictly from the final round (`round-N`); if the final round
+  rejects, earlier passing candidates are discarded and the prior adapter
+  remains live. After all expected clusters confirm commit, the round stays
+  `PROMOTE` while `ServerApp` publishes `checkpoints/promoted/` and
+  `adapters/global/v1.0-federated/` with bounded retries.
 
 <!-- prettier-ignore -->
 > [!IMPORTANT]
@@ -681,13 +680,13 @@ PromQL charts and `1` logs panel across five sections:
 
 <!-- mdformat off -->
 
-| Dashboard section                                 | Charts and primary PromQL / log metrics                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Expected healthy signature                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| :------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Edge serving** (`2` charts)                     | **vLLM request rate and latency (p95) by edge cluster** (p95 of `vllm:e2e_request_latency_seconds` and `vllm:time_to_first_token_seconds`), **vLLM KV cache usage and sleep state** (`vllm:kv_cache_usage_perc`, `fed_lora_vllm_is_sleeping`)                                                                                                                                                                                                                                                                                                                                             | `fed_lora_vllm_is_sleeping` flips `0 -> 1 -> 0` while `vllm-gemma4` enters Level-1 sleep during QLoRA `fit()` and wakes cleanly. KV-cache usage stays healthy, and latency charts populate during canary evaluation or any serving traffic.                                                                                                                                                                                                                    |
-| **GPU (NVIDIA DCGM Exporter)** (`4` charts)       | **GPU utilization and memory copy utilization** (`DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_MEM_COPY_UTIL`), **GPU framebuffer memory used and free** (`DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_FB_FREE`), **GPU power usage** (`DCGM_FI_DEV_POWER_USAGE`), **GPU temperature** (`DCGM_FI_DEV_GPU_TEMP`)                                                                                                                                                                                                                                                                                             | Framebuffer memory drops during `vLLM` sleep and reclaims during QLoRA `fit()` without exhausting VRAM. Utilization, memory copy, power, and temperature rise during active rounds or inference and return to idle baselines afterward.                                                                                                                                                                                                                        |
-| **Flower and serving pod resources** (`5` charts) | **Edge pod CPU usage** (`kubernetes_io:anthos_container_cpu_core_usage_time` in `fed-lora-poc` for `flwr-supernode`, `flwr-trainer`, `vllm-openai`), **Edge pod memory usage** (`kubernetes_io:anthos_container_memory_used_bytes`), **Central SuperLink CPU usage** (`kubernetes_io:container_cpu_core_usage_time` in `fed-lora-aggregator` for `flwr-superlink`), **Central SuperLink memory usage** (`kubernetes_io:container_memory_used_bytes`), **Container restarts (edge and central)** (`kubernetes_io:anthos_container_restart_count`, `kubernetes_io:container_restart_count`) | Distributed Cloud software only edge clusters export `kubernetes.io/anthos/container/*`, while central GKE exports `kubernetes.io/container/*`. CPU and memory stay within pod limits, and container restart counts remain `0` across rounds.                                                                                                                                                                                                                  |
-| **Federated learning** (`6` charts)               | **Federated training loss by edge cluster** (`fed_lora_round_loss{loss_type="kl_prox_total"}`), **Current federated round** (`fed_lora_current_round`), **Canary pass ratio by scope** (`fed_lora_canary_pass_ratio`), **Adapter promotions by verdict** (`fed_lora_canary_promotions_total{scope="fleet-consensus"}`), **Federated payload size per round** (`fed_lora_payload_bytes`), **Training phase duration** (`fed_lora_phase_duration_seconds`)                                                                                                                                  | `kl_prox_total` trends down across rounds as `fed_lora_current_round` advances. `fed_lora_canary_pass_ratio` meets the configured threshold across edge clusters and `fleet-consensus`. Filtering `fed_lora_canary_promotions_total` to `scope="fleet-consensus"` counts fleet-level promotions and rejections without summing edge emitters (`PROMOTE` increments, `REJECT` stays `0`). `uplink_fit` payloads stay compact (trainable `lora_B` tensors only). |
-| **Logs** (`1` panel)                              | **Federated learning and canary consensus structured logs** (`k8s_container` logs in `fed-lora-poc` and `fed-lora-aggregator` carrying `event_type`)                                                                                                                                                                                                                                                                                                                                                                                                                                      | Structured `CLIENT_FIT_COMPLETE`, `CLIENT_EVALUATE_COMPLETE`, and consensus promotion events stream across edge and central namespaces without unhandled errors.                                                                                                                                                                                                                                                                                               |
+| Dashboard section                                 | Charts and primary PromQL / log metrics                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Expected healthy signature                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| :------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Edge serving** (`2` charts)                     | **vLLM request rate and latency (p95) by edge cluster** (p95 of `vllm:e2e_request_latency_seconds` and `vllm:time_to_first_token_seconds`), **vLLM KV cache usage and sleep state** (`vllm:kv_cache_usage_perc`, `fed_lora_vllm_is_sleeping`)                                                                                                                                                                                                                                                                                                                                             | `fed_lora_vllm_is_sleeping` flips `0 -> 1 -> 0` while `vllm-gemma4` enters Level-1 sleep during QLoRA `fit()` and wakes cleanly. KV-cache usage stays healthy, and latency charts populate during canary evaluation or any serving traffic.                                                                                                                                                                                                                                                                                                                         |
+| **GPU (NVIDIA DCGM Exporter)** (`4` charts)       | **GPU utilization and memory copy utilization** (`DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_MEM_COPY_UTIL`), **GPU framebuffer memory used and free** (`DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_FB_FREE`), **GPU power usage** (`DCGM_FI_DEV_POWER_USAGE`), **GPU temperature** (`DCGM_FI_DEV_GPU_TEMP`)                                                                                                                                                                                                                                                                                             | Framebuffer memory drops during `vLLM` sleep and reclaims during QLoRA `fit()` without exhausting VRAM. Utilization, memory copy, power, and temperature rise during active rounds or inference and return to idle baselines afterward.                                                                                                                                                                                                                                                                                                                             |
+| **Flower and serving pod resources** (`5` charts) | **Edge pod CPU usage** (`kubernetes_io:anthos_container_cpu_core_usage_time` in `fed-lora-poc` for `flwr-supernode`, `flwr-trainer`, `vllm-openai`), **Edge pod memory usage** (`kubernetes_io:anthos_container_memory_used_bytes`), **Central SuperLink CPU usage** (`kubernetes_io:container_cpu_core_usage_time` in `fed-lora-aggregator` for `flwr-superlink`), **Central SuperLink memory usage** (`kubernetes_io:container_memory_used_bytes`), **Container restarts (edge and central)** (`kubernetes_io:anthos_container_restart_count`, `kubernetes_io:container_restart_count`) | Distributed Cloud software only edge clusters export `kubernetes.io/anthos/container/*`, while central GKE exports `kubernetes.io/container/*`. CPU and memory stay within pod limits, and container restart counts remain `0` across rounds.                                                                                                                                                                                                                                                                                                                       |
+| **Federated learning** (`6` charts)               | **Federated training loss by edge cluster** (`fed_lora_round_loss{loss_type="kl_prox_total"}`), **Current federated round** (`fed_lora_current_round`), **Canary pass ratio by scope** (`fed_lora_canary_pass_ratio`), **Adapter promotions by verdict** (`fed_lora_canary_promotions_total{scope="fleet-consensus"}`), **Federated payload size per round** (`fed_lora_payload_bytes`), **Training phase duration** (`fed_lora_phase_duration_seconds`), plus OpenMetrics counter `fed_lora_alias_publish_failures_total` (not charted on the dashboard; query in Metrics Explorer)      | `kl_prox_total` trends down across rounds as `fed_lora_current_round` advances. `fed_lora_canary_pass_ratio` meets the configured threshold across edge clusters and `fleet-consensus`. Filtering `fed_lora_canary_promotions_total` to `scope="fleet-consensus"` counts final `promote_commit` outcomes only (`PROMOTE` on commit, `REJECT` on final reject, never intermediate `canary_stage` passes) without summing edge emitters. `fed_lora_alias_publish_failures_total` stays `0`, and `uplink_fit` payloads stay compact (trainable `lora_B` tensors only). |
+| **Logs** (`1` panel)                              | **Federated learning and canary consensus structured logs** (`k8s_container` logs in `fed-lora-poc` and `fed-lora-aggregator` carrying `event_type`)                                                                                                                                                                                                                                                                                                                                                                                                                                      | Structured `CLIENT_FIT_COMPLETE`, `CLIENT_EVALUATE_COMPLETE`, and consensus promotion events stream across edge and central namespaces without unhandled errors.                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 <!-- mdformat on -->
 
@@ -711,9 +710,10 @@ charts and PromQL metrics:
 # Federated training loss by edge cluster (KL-anchored proximal loss)
 max by (store_id) (fed_lora_round_loss{loss_type="kl_prox_total"})
 
-# Per-scope canary pass ratio and fleet-consensus adapter promotions/rejections by verdict
+# Per-scope canary pass ratio, commit-round outcomes by verdict, and alias publish failures (un-charted on dashboard)
 avg by (scope) (fed_lora_canary_pass_ratio)
 max by (verdict) (fed_lora_canary_promotions_total{scope="fleet-consensus"})
+max(fed_lora_alias_publish_failures_total{scope="fleet-consensus"})
 
 # Edge serving p95 latency (populates with canary or serving traffic) and sleep state
 histogram_quantile(0.95, sum by (le, cluster) (rate(vllm:e2e_request_latency_seconds_bucket{namespace="fed-lora-poc"}[5m])))
@@ -866,9 +866,10 @@ closed (`JUDGE_UNAVAILABLE`) when the base-model judge fails or errors.
   [Monitoring > Metrics Explorer](https://console.cloud.google.com/monitoring/metrics-explorer),
   switch to the **PromQL** tab, and run
   `max by (verdict) (fed_lora_canary_promotions_total{scope="fleet-consensus"})`
-  below to confirm fleet-consensus promotions increment and rejections stay `0`.
-  Filter to `scope="fleet-consensus"` because edge clusters also emit this
-  metric and summing across scopes triple-counts verdicts:
+  below to confirm commit-round outcomes (`PROMOTE` increments, `REJECT` stays
+  `0`). This counter records final `promote_commit` outcomes rather than
+  `canary_stage` passes; filter to `scope="fleet-consensus"` because edge
+  clusters also emit it and summing triple-counts verdicts:
 
 ```promql
 max by (verdict) (fed_lora_canary_promotions_total{scope="fleet-consensus"})
@@ -898,27 +899,42 @@ never write checkpoints or receipts to `${GCS_BUCKET_URI}`:
 - **Central consensus verdict (per-round artifacts):** Under
   `require-global-consensus=true`, `ServerApp.aggregate_evaluate` requires
   unanimous Pass-1 approval across unique `store_id` responses meeting
-  `min-clients` with zero client failures. `ServerApp` uploads
-  `checkpoints/round-N/` weights, metadata, and canary files first, writing
-  `consensus_verdict.json` last; any upload error fails closed to `REJECT`.
-  Publication of `checkpoints/promoted/` and `adapters/global/v1.0-federated/`
-  is deferred until the final commit round confirms.
+  `min-clients` with zero client failures. `ServerApp` pre-writes a `PENDING`
+  verdict marker, uploads `checkpoints/round-N/` weights, metadata, and canary
+  files, and writes `consensus_verdict.json` last; any canary-stage upload error
+  fails closed to `REJECT`. Publication of `checkpoints/promoted/` and
+  `adapters/global/v1.0-federated/` is deferred until the final commit round
+  confirms.
 - **Phase 2, authoritative promotion sync (`promote_commit`, round `N+1`):**
   After the `N` training rounds, `ServerApp` skips `fit()` and resolves the
   commit verdict strictly from the final target round (`round-N`). On unanimous
   `PROMOTE`, each edge cluster logs `consensus_source=server_consensus_config`
-  and hot-swaps `/mnt/models/store-fed-lora-promoted`. Once all unique edge
-  clusters confirm commit, `ServerApp` publishes `checkpoints/promoted/` and
-  `adapters/global/v1.0-federated/` (writing `consensus_verdict.json` last).
-- **Fail-closed reject, trailing-round rules, and rollback:** If an earlier
-  round passes `canary_stage` (`PROMOTE`) but the final target round rejects
-  (`REJECT`), the earlier candidate is discarded. Both `checkpoints/promoted/`
-  and live edge clusters retain the previously committed adapter. On any client
-  failure, duplicate `store_id`, Cloud Storage upload error, or timeout
-  (`consensus_timeout_fail_closed`), `ServerApp` fails closed. On `REJECT` or
-  the next round's `fit()`, edge clients clean only `store-fed-lora-candidate`
-  (`rollback_unapproved_promotion()`), never deleting committed
-  `store-fed-lora-promoted` directories.
+  and hot-swaps `/mnt/models/store-fed-lora-promoted`. Once all expected edge
+  clusters confirm commit, the round stays `PROMOTE` (`promotion_committed=1`)
+  and `ServerApp` publishes `checkpoints/promoted/` and
+  `adapters/global/v1.0-federated/`. Alias verdict files carry a `PENDING`
+  marker during publication before `consensus_verdict.json` is written last.
+- **Commit-round reject and trailing-round rules:** If an earlier round passes
+  `canary_stage` (`PROMOTE`) but the final target round rejects (`REJECT`), the
+  earlier candidate is discarded. Both `checkpoints/promoted/` and edge clusters
+  keep the previously committed adapter. If `promote_commit` encounters an edge
+  failure, missing, duplicate, or unexpected confirmation, or verdict mismatch,
+  `ServerApp` fails closed and writes `REJECT` to `checkpoints/round-N/`
+  (verdict last). On `REJECT` or the next round's `fit()`, edge clients clean
+  only `store-fed-lora-candidate` (`rollback_unapproved_promotion()`), never
+  deleting committed `store-fed-lora-promoted` directories.
+- **Post-commit alias publication failure:** If publishing
+  `checkpoints/promoted/` or `adapters/global/v1.0-federated/` fails after all
+  edge clusters confirm commit, `ServerApp` retries with bounded exponential
+  backoff. If retries fail, the round verdict stays `PROMOTE` and edge clusters
+  keep serving the committed adapter while `checkpoints/round-N/` remains
+  intact. `ServerApp` marks touched alias prefixes `ALIAS_PUBLISH_FAILED`,
+  reports `alias_publish_status=failed`, logs
+  `event_type="ALIAS_PUBLISH_FAILED"`, and increments
+  `fed_lora_alias_publish_failures_total`. Because no standalone alias-republish
+  script exists, recover by copying `checkpoints/round-N/` into both alias
+  prefixes (writing `consensus_verdict.json` last) or re-running a promotion
+  round.
 
 **Quality gating considerations:** Edge-local two-pass canary evaluation pairs
 authoritative deterministic probes with a zero-VRAM resident base-model judge
@@ -1502,6 +1518,7 @@ max by (cluster) (DCGM_FI_DEV_FB_USED)
 | `ClientApp.fit()` fails with missing `/mnt/models/edge-data/store-N/train.jsonl`                                                                                                                                                                                      | Raw edge training data is staged out of band onto each edge cluster PVC rather than committed to Git or `FleetPackage`.                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Run [`scripts/stage_store_training_data.sh`](../scripts/stage_store_training_data.sh) with `--store all` (or `kubectl cp` for onboarded edge clusters `3+`) and confirm the SHA-256 digest on `/mnt/models/edge-data/store-N/train.jsonl`.                                                                                                                                                                                                                    |
 | `gcloud beta container fleet config-management status` reports `NOT_INSTALLED` false negative                                                                                                                                                                         | Legacy Fleet Config Management status endpoint does not reflect Config Delivery `FleetPackage` `RootSync` state.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Query `gcloud container fleet packages rollouts list` and `kubectl get rootsyncs.configsync.gke.io -n config-management-system` on each cluster instead.                                                                                                                                                                                                                                                                                                      |
 | `gcloud container fleet memberships` command fails with `NOT_FOUND` for an edge or central cluster                                                                                                                                                                    | Central GKE memberships register regionally (`--location="${REGION}"`), whereas Distributed Cloud software only edge memberships register globally (`--location=global`).                                                                                                                                                                                                                                                                                                                                                                                                          | Pass `--location=global` for Distributed Cloud software only edge clusters and `--location="${REGION}"` for the central GKE aggregator, or run `gcloud container fleet memberships list --project="${PROJECT_ID}"` to verify locations.                                                                                                                                                                                                                       |
+| `ServerApp` reports `alias_publish_status=failed`, Cloud Logging shows `event_type="ALIAS_PUBLISH_FAILED"`, or `fed_lora_alias_publish_failures_total` increments                                                                                                     | Post-commit Cloud Storage publication to `checkpoints/promoted/` or `adapters/global/v1.0-federated/` failed after bounded backoff retries (for example, transient Cloud Storage error or `fl-central-agg-sa` IAM issue). Edge clusters already committed and keep serving the `PROMOTE` adapter, `checkpoints/round-N/` stays intact, and touched alias prefixes carry `ALIAS_PUBLISH_FAILED` (or `PENDING`).                                                                                                                                                                     | Confirm `fl-central-agg-sa` holds `roles/storage.objectAdmin` on `gs://${GCS_BUCKET}` and Cloud Storage is reachable. Because no standalone alias-republish script exists, re-sync both alias prefixes from the intact `checkpoints/round-N/` objects with `gcloud storage cp` (copying weights, config, `metadata.json`, and `canary.json` first, and `consensus_verdict.json` last) or re-run a promotion round (`flwr run`).                               |
 
 <!-- mdformat on -->
 
