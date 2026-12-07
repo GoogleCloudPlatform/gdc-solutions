@@ -123,6 +123,7 @@ def _default_state(
             "PROMOTE": 0,
             "REJECT": 0,
         },
+        "alias_publish_failures_total": 0,
         "phase_duration_seconds": {
             "vllm_sleep": 0.0,
             "model_load": 0.0,
@@ -314,6 +315,17 @@ def render_openmetrics(state: Dict[str, Any]) -> str:
             f" {int(val)}"
         )
 
+    # 13. fed_lora_alias_publish_failures_total
+    lines.append(
+        "# HELP fed_lora_alias_publish_failures_total Cumulative count of"
+        " post-commit Cloud Storage promoted/global alias publication failures."
+    )
+    lines.append("# TYPE fed_lora_alias_publish_failures_total counter")
+    lines.append(
+        f'fed_lora_alias_publish_failures_total{{scope="{fleet_scope}",store_id="{store_id}",cluster_name="{cluster_name}"}}'
+        f' {int(state.get("alias_publish_failures_total", 0))}'
+    )
+
     return "\n".join(lines) + "\n"
 
 
@@ -380,6 +392,18 @@ def update_metrics_state(
                         promo_state[verdict_key] = (
                             int(new_val) if reset else max(prev_val, int(new_val))
                         )
+                    continue
+                if k == "alias_publish_failures_delta":
+                    inc = max(0, int(v))
+                    state["alias_publish_failures_total"] = (
+                        int(state.get("alias_publish_failures_total", 0)) + inc
+                    )
+                    continue
+                if k == "alias_publish_failures_total":
+                    prev_val = int(state.get("alias_publish_failures_total", 0))
+                    state["alias_publish_failures_total"] = (
+                        int(v) if reset else max(prev_val, int(v))
+                    )
                     continue
                 if isinstance(v, dict) and isinstance(state.get(k), dict):
                     state[k].update(v)
