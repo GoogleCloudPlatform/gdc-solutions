@@ -584,6 +584,58 @@
         "yPos": 36
       },
       {
+        "height": 4,
+        "widget": {
+          "title": "Commit anomalies and alias publish failures",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "legendTemplate": "Partial commits (known subset)",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(fed_lora_partial_commits_total{scope=\"fleet-consensus\"})"
+                }
+              },
+              {
+                "legendTemplate": "Indeterminate commits (unconfirmed edges)",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(fed_lora_indeterminate_commits_total{scope=\"fleet-consensus\"})"
+                }
+              },
+              {
+                "legendTemplate": "Incomplete fit cohorts (fail-closed)",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(fed_lora_fit_cohort_incomplete_total{scope=\"fleet-consensus\"})"
+                }
+              },
+              {
+                "legendTemplate": "Cloud Storage alias publish failures",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max(fed_lora_alias_publish_failures_total{scope=\"fleet-consensus\"})"
+                }
+              }
+            ],
+            "yAxis": {
+              "label": "Count",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 12,
+        "xPos": 0,
+        "yPos": 40
+      },
+      {
         "height": 1,
         "widget": {
           "sectionHeader": {
@@ -594,7 +646,7 @@
         },
         "width": 12,
         "xPos": 0,
-        "yPos": 40
+        "yPos": 44
       },
       {
         "height": 4,
@@ -607,7 +659,7 @@
         },
         "width": 12,
         "xPos": 0,
-        "yPos": 41
+        "yPos": 45
       }
     ]
   }

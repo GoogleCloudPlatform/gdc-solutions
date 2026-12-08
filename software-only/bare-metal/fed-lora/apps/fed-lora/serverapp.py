@@ -894,15 +894,49 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         self._last_promoted_global: Optional[List[np.ndarray]] = (
             [a.copy() for a in self.current_global] if self.current_global else None
         )
+        self._prev_promoted_global: Optional[List[np.ndarray]] = (
+            [a.copy() for a in self.current_global] if self.current_global else None
+        )
         self.last_global_verdict: str = "NONE"
         self._last_promoted_round: int = 0
+        self._prev_promoted_round: int = 0
         self._last_stores_passed: List[str] = []
         self._last_stores_rejected: List[str] = []
         self._round_verdicts: Dict[int, str] = {}
         self._round_stores: Dict[int, Tuple[List[str], List[str]]] = {}
+        self._round_passed_cids: Dict[int, Dict[str, str]] = {}
+        self._dispatched_commit_cids: Dict[int, Dict[str, str]] = {}
+        self._commit_promote_dispatched: Dict[int, bool] = {}
+        self._fit_dispatched_rounds: Dict[int, List[str]] = {}
+        self._fit_failed_rounds: Dict[int, Dict[str, Any]] = {}
+        self._proxy_to_store: Dict[str, str] = {}
         self._round_verdict_context: Dict[int, Dict[str, Any]] = {}
         self.comm_tracker = CommunicationTracker()
         self._pending_round_artifacts: Dict[int, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _proxy_key(client_proxy: ClientProxy) -> str:
+        """Returns the stable ClientProxy identifier (cid or node_id)."""
+        cid = str(getattr(client_proxy, "cid", "") or "").strip()
+        if cid:
+            return cid
+        node_id = getattr(client_proxy, "node_id", None)
+        return str(node_id) if node_id is not None else ""
+
+    def _finalize_zero_client_commit_round(
+        self, server_round: int, target_round: int
+    ) -> None:
+        """Finalizes a commit round fail-closed when 0 clients are online.
+
+        Flower's Server.evaluate_round returns early without calling
+        aggregate_evaluate when configure_evaluate returns []. Marking
+        promote_dispatched=False and invoking aggregate_evaluate(server_round, [], [])
+        guarantees round-<target>/ is revoked to REJECT and the commit counter
+        emits exactly once.
+        """
+        self._commit_promote_dispatched[target_round] = False
+        self._dispatched_commit_cids[target_round] = {}
+        self.aggregate_evaluate(server_round, [], [])
 
     def _write_local_verdict_files(
         self,
@@ -917,6 +951,17 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         canary_records: List[Dict[str, Any]],
         num_stores_evaluated: int,
         err_msg: str = "",
+        commit_status: str = "",
+        committed_stores: Optional[List[str]] = None,
+        rejected_stores: Optional[List[str]] = None,
+        unconfirmed_stores: Optional[List[str]] = None,
+        missing_stores: Optional[List[str]] = None,
+        expected_stores: Optional[List[str]] = None,
+        unexpected_committed_stores: Optional[List[str]] = None,
+        duplicate_committed_stores: Optional[List[str]] = None,
+        fit_stores_returned: Optional[List[str]] = None,
+        fit_stores_missing: Optional[List[str]] = None,
+        promoted_aliases_updated: Optional[bool] = None,
     ) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         c_payload: Dict[str, Any] = {
@@ -947,6 +992,39 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             "nodes": canary_records,
             "timestamp": now_iso,
         }
+        if commit_status:
+            c_payload["status"] = commit_status
+            v_payload["status"] = commit_status
+        if committed_stores is not None:
+            c_payload["committed_stores"] = list(committed_stores)
+            v_payload["committed_stores"] = list(committed_stores)
+        if rejected_stores is not None:
+            c_payload["rejected_stores"] = list(rejected_stores)
+            v_payload["rejected_stores"] = list(rejected_stores)
+        if unconfirmed_stores is not None:
+            c_payload["unconfirmed_stores"] = list(unconfirmed_stores)
+            v_payload["unconfirmed_stores"] = list(unconfirmed_stores)
+        if missing_stores is not None:
+            c_payload["missing_stores"] = list(missing_stores)
+            v_payload["missing_stores"] = list(missing_stores)
+        if expected_stores is not None:
+            c_payload["expected_stores"] = list(expected_stores)
+            v_payload["expected_stores"] = list(expected_stores)
+        if unexpected_committed_stores is not None:
+            c_payload["unexpected_committed_stores"] = list(unexpected_committed_stores)
+            v_payload["unexpected_committed_stores"] = list(unexpected_committed_stores)
+        if duplicate_committed_stores is not None:
+            c_payload["duplicate_committed_stores"] = list(duplicate_committed_stores)
+            v_payload["duplicate_committed_stores"] = list(duplicate_committed_stores)
+        if fit_stores_returned is not None:
+            c_payload["fit_stores_returned"] = list(fit_stores_returned)
+            v_payload["fit_stores_returned"] = list(fit_stores_returned)
+        if fit_stores_missing is not None:
+            c_payload["fit_stores_missing"] = list(fit_stores_missing)
+            v_payload["fit_stores_missing"] = list(fit_stores_missing)
+        if promoted_aliases_updated is not None:
+            c_payload["promoted_aliases_updated"] = bool(promoted_aliases_updated)
+            v_payload["promoted_aliases_updated"] = bool(promoted_aliases_updated)
         if err_msg:
             c_payload["publish_error"] = err_msg
             v_payload["publish_error"] = err_msg
@@ -984,6 +1062,163 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         os.makedirs(os.path.dirname(os.path.abspath(marker_path)), exist_ok=True)
         with open(marker_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
+
+    def _record_fit_failed_round(
+        self,
+        server_round: int,
+        *,
+        status: str,
+        reason: str,
+        stores_returned: List[str],
+        stores_missing: List[str],
+        duplicate_store_ids: List[str],
+        failures_count: int,
+        min_fit_quorum: int,
+    ) -> None:
+        """Records a fail-closed fit round (S-6, S-7, S-8b, N-8, N-10).
+
+        Writes round-N/metadata.json -> canary.json -> consensus_verdict.json in
+        strict metadata-first / verdict-last order so a prior run's
+        round-N/metadata.json (status="promoted") is never left next to the new
+        REJECT verdict, keeps stores_rejected=[] (canary-only semantics), emits
+        FIT_COHORT_INCOMPLETE ERROR Cloud Log, and increments
+        fed_lora_fit_cohort_incomplete_total.
+        """
+        dedup_dups = sorted(set(duplicate_store_ids))
+        self._pending_round_artifacts.pop(server_round, None)
+        self._fit_failed_rounds[server_round] = {
+            "status": status,
+            "reason": reason,
+            "stores_returned": list(stores_returned),
+            "stores_missing": list(stores_missing),
+            "duplicate_store_ids": dedup_dups,
+            "failures": int(failures_count),
+            "min_fit_clients": int(min_fit_quorum),
+        }
+        self._round_verdicts[server_round] = "REJECT"
+        self.last_global_verdict = "REJECT"
+        # N-8: stores_rejected is reserved strictly for explicit canary
+        # rejections; fit misses live in fit_stores_returned / fit_stores_missing.
+        self._round_stores[server_round] = ([], [])
+        self._round_passed_cids[server_round] = {}
+        if self._last_promoted_global is not None:
+            self.current_global = [a.copy() for a in self._last_promoted_global]
+
+        ckpt_dir = f"/tmp/checkpoints/round-{server_round}"
+        os.makedirs(ckpt_dir, exist_ok=True)
+        metadata_path = os.path.join(ckpt_dir, "metadata.json")
+        canary_path = os.path.join(ckpt_dir, "canary.json")
+        consensus_path = os.path.join(ckpt_dir, "consensus_verdict.json")
+        gcs_round_prefix = f"{self.gcs_bucket_prefix}/round-{server_round}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        fit_meta: Dict[str, Any] = {
+            "flwr_run_id": self.flwr_run_id,
+            "aggregation_session_id": self.aggregation_session_id,
+            "run_id": self.run_id,
+            "round": int(server_round),
+            "status": status,
+            "canary_verdict": "REJECT",
+            "reason": reason,
+            "fit_stores_returned": list(stores_returned),
+            "fit_stores_missing": list(stores_missing),
+            "duplicate_store_ids": dedup_dups,
+            "failures": int(failures_count),
+            "min_fit_clients": int(min_fit_quorum),
+            "promoted_aliases_updated": False,
+            "timestamp": now_iso,
+        }
+        with open(metadata_path, "w", encoding="utf-8") as f_meta:
+            json.dump(fit_meta, f_meta, indent=2)
+        self._write_local_verdict_files(
+            canary_path=canary_path,
+            consensus_path=consensus_path,
+            server_round=server_round,
+            verdict_str="REJECT",
+            passed_bool=False,
+            stores_passed=[],
+            stores_rejected=[],
+            duplicate_store_ids=dedup_dups,
+            canary_records=[],
+            num_stores_evaluated=0,
+            err_msg=reason,
+            commit_status=status,
+            fit_stores_returned=list(stores_returned),
+            fit_stores_missing=list(stores_missing),
+            promoted_aliases_updated=False,
+        )
+        self._round_verdict_context[server_round] = {
+            "metadata_path": metadata_path,
+            "canary_path": canary_path,
+            "consensus_path": consensus_path,
+            "gcs_round_prefix": gcs_round_prefix,
+            "stores_passed": [],
+            "stores_rejected": [],
+            "duplicate_store_ids": dedup_dups,
+            "canary_records": [],
+            "num_stores_evaluated": 0,
+        }
+        # S-8b: Strict metadata-first / verdict-last upload order on round-N/.
+        for lp, uri in (
+            (metadata_path, f"{gcs_round_prefix}/metadata.json"),
+            (canary_path, f"{gcs_round_prefix}/canary.json"),
+            (consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"),
+        ):
+            try:
+                upload_file_to_gcs(lp, uri)
+            except Exception as up_exc:
+                logger.warning(
+                    "Best-effort %s upload failed for %s: %s",
+                    status,
+                    uri,
+                    up_exc,
+                )
+        try:
+            fit_obs_updates: Dict[str, Any] = {
+                "current_round": int(server_round),
+                "worker_active": {"aggregate": 0},
+                "fit_cohort_incomplete_delta": 1,
+            }
+            if self.num_training_rounds is None:
+                fit_obs_updates["canary_promotions_delta"] = {"REJECT": 1}
+            _obs.update_metrics_state(
+                updates=fit_obs_updates,
+                store_id="global",
+                cluster_name=None,
+            )
+            _obs.emit_cloud_log(
+                event_type="FIT_COHORT_INCOMPLETE",
+                message=(
+                    f"SuperLink Round {server_round} fit failed closed"
+                    f" (status={status}): stores_returned={stores_returned},"
+                    f" stores_missing={stores_missing},"
+                    f" duplicates={dedup_dups},"
+                    f" failures={failures_count} (min_fit_clients={min_fit_quorum});"
+                    " skipping aggregation and canary evaluation."
+                ),
+                severity="ERROR",
+                component="flwr-superlink",
+                server_round=int(server_round),
+                store_id="global",
+                cluster_name=None,
+                scope="fleet-consensus",
+                metrics={
+                    "fit_cohort_incomplete": 1,
+                    "stores_returned_count": len(stores_returned),
+                    "stores_missing_count": len(stores_missing),
+                    "stores_returned": list(stores_returned),
+                    "stores_missing": list(stores_missing),
+                    "duplicate_store_ids": dedup_dups,
+                    "failures": int(failures_count),
+                    "min_fit_clients": int(min_fit_quorum),
+                },
+                extra_labels={
+                    "fit_status": status,
+                    "stores_returned": ",".join(stores_returned),
+                    "stores_missing": ",".join(stores_missing),
+                },
+            )
+        except Exception as obs_exc:
+            logger.debug("Fit fail-closed telemetry skipped: %s", obs_exc)
 
     def _publish_promoted_aliases(self, target_round: int) -> Tuple[bool, str, int]:
         """Publishes GCS promoted/ and global_adapter_gcs_prefix/ after edges confirm commit.
@@ -1243,10 +1478,19 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             )
             return []
         prev_round = int(server_round - 1)
-        prev_verdict = (
+        raw_prev_verdict = (
             str(self._round_verdicts.get(prev_round, "REJECT")).upper()
             if prev_round >= 1
-            else self.last_global_verdict
+            else str(self.last_global_verdict).upper()
+        )
+        # Fail-closed: treat PARTIAL_COMMIT (and any non-PROMOTE prior round
+        # verdict) as REJECT for next-round training initialization. Edge
+        # clusters that already committed keep serving until the next full
+        # commit restores fleet-wide consistency.
+        prev_verdict = (
+            "PROMOTE"
+            if raw_prev_verdict == "PROMOTE"
+            else ("NONE" if prev_round < 1 and raw_prev_verdict == "NONE" else "REJECT")
         )
         if prev_verdict == "REJECT" and self._last_promoted_global is not None:
             self.current_global = [a.copy() for a in self._last_promoted_global]
@@ -1256,6 +1500,39 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         client_instructions = super().configure_fit(
             server_round, effective_params, client_manager
         )
+        self._fit_failed_rounds.pop(server_round, None)
+        self._fit_dispatched_rounds[server_round] = [
+            self._proxy_key(c) for c, _ in client_instructions
+        ]
+        if not client_instructions:
+            # N-10: A zero-sampled-client fit round must leave the exact same
+            # audit trail as any other fit failure (FIT_COHORT_INCOMPLETE event,
+            # counter increment, and round-N metadata + canary + verdict files).
+            min_fit_quorum = max(int(self.min_fit_clients), 1)
+            zero_reason = (
+                f"fit_cohort_incomplete("
+                f"zero_clients_sampled,"
+                f" min_fit_clients={min_fit_quorum})"
+            )
+            logger.error(
+                "[FitFailClosed] Round %d configure_fit sampled 0 clients"
+                " (%s): recording round-%d verdict as REJECT"
+                " (fit_cohort_incomplete) and keeping previous global adapter.",
+                server_round,
+                zero_reason,
+                server_round,
+            )
+            self._record_fit_failed_round(
+                server_round,
+                status="fit_cohort_incomplete",
+                reason=zero_reason,
+                stores_returned=[],
+                stores_missing=[],
+                duplicate_store_ids=[],
+                failures_count=0,
+                min_fit_quorum=min_fit_quorum,
+            )
+            return []
         for _, fit_ins in client_instructions:
             fit_ins.config["prev_round_global_verdict"] = prev_verdict
             fit_ins.config["prev_round_consensus_round"] = prev_round
@@ -1273,19 +1550,124 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         if self.is_promotion_commit_round(server_round):
             target_round = int(self.num_training_rounds or max(server_round - 1, 1))
             # Resolve commit verdict strictly from target_round's own aggregate_evaluate
-            # record (fail-closed to REJECT if target_round's evaluation was skipped).
+            # record AND verify _last_promoted_round/_last_promoted_global consistency
+            # (fail-closed to REJECT so fallback parameters can never be dispatched
+            # alongside global_consensus_verdict="PROMOTE").
             round_verdict = str(
                 self._round_verdicts.get(target_round, "REJECT")
             ).upper()
-            verdict = "PROMOTE" if round_verdict == "PROMOTE" else "REJECT"
             round_passed, round_rejected = self._round_stores.get(
                 target_round, ([], [])
             )
-            commit_params = (
-                ndarrays_to_parameters(self._last_promoted_global)
-                if verdict == "PROMOTE"
+            expected_stores = set(round_passed)
+            passed_cid_map = dict(self._round_passed_cids.get(target_round, {}))
+            verdict = (
+                "PROMOTE"
+                if round_verdict == "PROMOTE"
                 and self._last_promoted_round == target_round
                 and self._last_promoted_global is not None
+                and len(expected_stores) >= max(int(self.min_evaluate_clients), 1)
+                else "REJECT"
+            )
+            avail = client_manager.num_available()
+            if avail <= 0:
+                logger.warning(
+                    "[ConsensusCommit] Round %d verdict=%s and 0 clients"
+                    " online; finalizing zero-client commit fail-closed.",
+                    target_round,
+                    verdict,
+                )
+                self._finalize_zero_client_commit_round(server_round, target_round)
+                return []
+            all_clients_map = (
+                client_manager.all() if hasattr(client_manager, "all") else None
+            )
+            if isinstance(all_clients_map, dict):
+                available_clients = list(all_clients_map.values())
+            else:
+                available_clients = client_manager.sample(
+                    num_clients=avail, min_num_clients=1
+                )
+            if not available_clients:
+                logger.warning(
+                    "[ConsensusCommit] Round %d verdict=%s and 0 clients"
+                    " sampled; finalizing zero-client commit fail-closed.",
+                    target_round,
+                    verdict,
+                )
+                self._finalize_zero_client_commit_round(server_round, target_round)
+                return []
+
+            if verdict == "PROMOTE":
+                targeted_clients: List[ClientProxy] = []
+                seen_target_stores: set[str] = set()
+                non_passed_cids: List[str] = []
+                for client in available_clients:
+                    pkey = self._proxy_key(client)
+                    mapped_sid = passed_cid_map.get(pkey)
+                    if (
+                        mapped_sid
+                        and mapped_sid in expected_stores
+                        and mapped_sid not in seen_target_stores
+                    ):
+                        targeted_clients.append(client)
+                        seen_target_stores.add(mapped_sid)
+                    else:
+                        non_passed_cids.append(pkey)
+                if seen_target_stores != expected_stores:
+                    missing_expected = sorted(expected_stores - seen_target_stores)
+                    stale_passed_cids = {
+                        sid: cid
+                        for cid, sid in passed_cid_map.items()
+                        if sid in missing_expected
+                    }
+                    logger.error(
+                        "[ConsensusCommit] Failing closed to REJECT before"
+                        " dispatch for round %d: online passed stores %s do"
+                        " not match expected stores_passed %s"
+                        " (missing_stores=%s, stale_passed_cids=%s,"
+                        " unmapped_online_cids=%s). If a SuperNode restarted"
+                        " and re-registered with a new node_id between canary"
+                        " and commit, re-run the federation.",
+                        target_round,
+                        sorted(seen_target_stores),
+                        sorted(expected_stores),
+                        missing_expected,
+                        stale_passed_cids,
+                        sorted(non_passed_cids),
+                    )
+                    verdict = "REJECT"
+                    dispatch_clients = available_clients
+                    self._dispatched_commit_cids[target_round] = {}
+                    self._commit_promote_dispatched[target_round] = False
+                else:
+                    if non_passed_cids:
+                        logger.warning(
+                            "[ConsensusCommit] Excluding %d non-passed/unknown"
+                            " client(s) %s from PROMOTE dispatch for round %d"
+                            " (stores_passed=%s).",
+                            len(non_passed_cids),
+                            non_passed_cids,
+                            target_round,
+                            sorted(expected_stores),
+                        )
+                    targeted_clients.sort(
+                        key=lambda c: passed_cid_map.get(self._proxy_key(c), "")
+                    )
+                    dispatch_clients = targeted_clients
+                    self._dispatched_commit_cids[target_round] = {
+                        self._proxy_key(c): passed_cid_map[self._proxy_key(c)]
+                        for c in targeted_clients
+                    }
+                    self._commit_promote_dispatched[target_round] = True
+            else:
+                dispatch_clients = available_clients
+                self._dispatched_commit_cids[target_round] = {}
+                self._commit_promote_dispatched[target_round] = False
+
+            commit_params = (
+                ndarrays_to_parameters(self._last_promoted_global)
+                if verdict == "PROMOTE" and self._last_promoted_global is not None
                 else parameters
             )
             base_cfg: Dict[str, Scalar] = (
@@ -1293,24 +1675,10 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 if self.on_evaluate_config_fn is not None
                 else {}
             )
-            if verdict == "PROMOTE":
-                client_instructions = super().configure_evaluate(
-                    server_round, commit_params, client_manager
-                )
-            else:
-                avail = client_manager.num_available()
-                if avail <= 0:
-                    logger.warning(
-                        "[ConsensusCommit] Round %d verdict=REJECT and 0 clients"
-                        " online; skipping commit notification.",
-                        target_round,
-                    )
-                    return []
-                clients = client_manager.sample(num_clients=avail, min_num_clients=1)
-                client_instructions = [
-                    (c, fl.common.EvaluateIns(commit_params, dict(base_cfg)))
-                    for c in clients
-                ]
+            client_instructions = [
+                (c, fl.common.EvaluateIns(commit_params, dict(base_cfg)))
+                for c in dispatch_clients
+            ]
             for _, eval_ins in client_instructions:
                 eval_ins.config["evaluation_phase"] = "promote_commit"
                 eval_ins.config["promote_only"] = True
@@ -1336,11 +1704,54 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             )
             return client_instructions
 
+        if server_round in self._fit_failed_rounds:
+            fit_fail_info = self._fit_failed_rounds[server_round]
+            logger.warning(
+                "[FitFailClosed] Skipping canary_stage evaluate for round %d:"
+                " fit failed closed (%s; returned=%s, missing=%s). Previous"
+                " global adapter is preserved.",
+                server_round,
+                fit_fail_info.get("status", "fit_cohort_incomplete"),
+                fit_fail_info.get("stores_returned", []),
+                fit_fail_info.get("stores_missing", []),
+            )
+            return []
+        if (
+            server_round in self._fit_dispatched_rounds
+            and server_round not in self._pending_round_artifacts
+        ):
+            logger.warning(
+                "[FitFailClosed] Skipping canary_stage evaluate for round %d:"
+                " no candidate artifact was staged after fit (no_candidate_staged)."
+                " Recording round verdict as REJECT.",
+                server_round,
+            )
+            dispatched_cids = list(self._fit_dispatched_rounds.get(server_round, []))
+            missing_dispatched = sorted(
+                {str(self._proxy_to_store.get(cid) or cid) for cid in dispatched_cids}
+            )
+            self._record_fit_failed_round(
+                server_round,
+                status="no_candidate_staged",
+                reason="no_candidate_staged",
+                stores_returned=[],
+                stores_missing=missing_dispatched,
+                duplicate_store_ids=[],
+                failures_count=0,
+                min_fit_quorum=max(int(self.min_fit_clients), 1),
+            )
+            return []
+
         prev_round = int(server_round - 1)
-        prev_verdict = (
+        raw_prev_verdict = (
             str(self._round_verdicts.get(prev_round, "REJECT")).upper()
             if prev_round >= 1
-            else self.last_global_verdict
+            else str(self.last_global_verdict).upper()
+        )
+        prev_verdict = (
+            "PROMOTE"
+            if raw_prev_verdict == "PROMOTE"
+            else ("NONE" if prev_round < 1 and raw_prev_verdict == "NONE" else "REJECT")
         )
         client_instructions = super().configure_evaluate(
             server_round, parameters, client_manager
@@ -1369,8 +1780,85 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         results: List[Tuple[ClientProxy, FitRes]],
         failures: List[Union[Tuple[ClientProxy, FitRes], BaseException]],
     ) -> Tuple[Optional[Parameters], Dict[str, Scalar]]:
-        if not results:
-            return (None, {})
+        # S-6 / S-7 fail-closed fit cohort validation:
+        # Never aggregate, stage, or promote a partial fit cohort when any client
+        # failed/timed out, duplicate store_ids replied, or fewer unique stores
+        # (by store_id, not node_id) returned than min_fit_clients.
+        min_fit_quorum = max(int(self.min_fit_clients), 1)
+        seen_fit_stores: set[str] = set()
+        duplicate_fit_sids: List[str] = []
+        responded_fit_cids: set[str] = set()
+        for client_proxy, fit_res in results:
+            pkey = self._proxy_key(client_proxy)
+            responded_fit_cids.add(pkey)
+            fit_sid = str(
+                (fit_res.metrics or {}).get("store_id", client_proxy.cid)
+            ).strip() or str(client_proxy.cid)
+            self._proxy_to_store[pkey] = fit_sid
+            if fit_sid in seen_fit_stores:
+                duplicate_fit_sids.append(fit_sid)
+            else:
+                seen_fit_stores.add(fit_sid)
+
+        dispatched_fit_cids = list(self._fit_dispatched_rounds.get(server_round, []))
+        missing_fit_sids: set[str] = set()
+        for d_cid in dispatched_fit_cids:
+            if d_cid not in responded_fit_cids:
+                missing_fit_sids.add(str(self._proxy_to_store.get(d_cid) or d_cid))
+        for fail_item in failures:
+            if isinstance(fail_item, tuple) and len(fail_item) >= 1:
+                f_key = self._proxy_key(fail_item[0])
+                f_sid = str(self._proxy_to_store.get(f_key) or f_key)
+                if f_sid and f_sid not in seen_fit_stores:
+                    missing_fit_sids.add(f_sid)
+
+        stores_returned = sorted(seen_fit_stores)
+        stores_missing_fit = sorted(missing_fit_sids - seen_fit_stores)
+        fit_cohort_incomplete = (
+            not results
+            or len(failures) > 0
+            or len(seen_fit_stores) < min_fit_quorum
+            or len(duplicate_fit_sids) > 0
+        )
+        if fit_cohort_incomplete:
+            fit_reason = (
+                f"fit_cohort_incomplete("
+                f"min_fit_clients={min_fit_quorum},"
+                f" stores_returned={stores_returned},"
+                f" stores_missing={stores_missing_fit},"
+                f" duplicate_store_ids={sorted(set(duplicate_fit_sids))},"
+                f" failures={len(failures)})"
+            )
+            logger.error(
+                "[FitFailClosed] Round %d fit failed closed (%s): refusing to"
+                " aggregate or stage candidate; recording round-%d verdict as"
+                " REJECT (fit_cohort_incomplete) and keeping previous global"
+                " adapter.",
+                server_round,
+                fit_reason,
+                server_round,
+            )
+            self._record_fit_failed_round(
+                server_round,
+                status="fit_cohort_incomplete",
+                reason=fit_reason,
+                stores_returned=stores_returned,
+                stores_missing=stores_missing_fit,
+                duplicate_store_ids=duplicate_fit_sids,
+                failures_count=len(failures),
+                min_fit_quorum=min_fit_quorum,
+            )
+            return (
+                None,
+                {
+                    "verdict": "REJECT",
+                    "status": "fit_cohort_incomplete",
+                    "fit_cohort_incomplete": 1,
+                    "stores_returned": ",".join(stores_returned),
+                    "stores_missing": ",".join(stores_missing_fit),
+                    "failures": len(failures),
+                },
+            )
         client_b_lists: List[List[np.ndarray]] = []
         client_norms: List[float] = []
         client_a_hashes: List[str] = []
@@ -1392,6 +1880,10 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             ),
         )
         for client_proxy, fit_res in sorted_results:
+            fit_sid = str(
+                (fit_res.metrics or {}).get("store_id", client_proxy.cid)
+            ).strip() or str(client_proxy.cid)
+            self._proxy_to_store[self._proxy_key(client_proxy)] = fit_sid
             measured_uplink_bytes += sum(len(t) for t in fit_res.parameters.tensors)
             arrs = parameters_to_ndarrays(fit_res.parameters)
             norm_before = compute_frobenius_norm(arrs)
@@ -1852,15 +2344,39 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             commit_verdict = "PROMOTE" if round_verdict == "PROMOTE" else "REJECT"
             round_passed, _ = self._round_stores.get(target_round, ([], []))
             expected_stores = set(round_passed)
-            confirmed_stores = []
+            passed_cid_map = self._round_passed_cids.get(target_round, {})
+            dispatched_cid_map = self._dispatched_commit_cids.get(target_round, {})
+            promote_was_dispatched = self._commit_promote_dispatched.get(
+                target_round, commit_verdict == "PROMOTE"
+            )
+            dispatched_stores = (
+                set(dispatched_cid_map.values())
+                if dispatched_cid_map
+                else (set(expected_stores) if promote_was_dispatched else set())
+            )
+
+            responded_stores: List[str] = []
+            seen_commit_sids: set[str] = set()
+            duplicate_commit_sids: List[str] = []
+            confirmed_promote_stores: List[str] = []
+            rejected_commit_stores: List[str] = []
             for client_proxy, eval_res in results:
                 m = eval_res.metrics or {}
                 sid = str(m.get("store_id", client_proxy.cid)).strip() or str(
                     client_proxy.cid
                 )
+                self._proxy_to_store[self._proxy_key(client_proxy)] = sid
                 c_verdict = str(m.get("consensus_verdict", "UNKNOWN")).upper()
                 c_status = str(m.get("status", "unknown"))
-                confirmed_stores.append(sid)
+                responded_stores.append(sid)
+                if sid in seen_commit_sids:
+                    duplicate_commit_sids.append(sid)
+                else:
+                    seen_commit_sids.add(sid)
+                if c_verdict == "PROMOTE":
+                    confirmed_promote_stores.append(sid)
+                else:
+                    rejected_commit_stores.append(sid)
                 logger.info(
                     "  [ConsensusCommit] SuperNode %s confirmed round %d"
                     " (verdict=%s, status=%s)",
@@ -1869,39 +2385,186 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     c_verdict,
                     c_status,
                 )
-            unique_confirmed = set(confirmed_stores)
+
+            # Flower 1.36 compat surfaces dropped/timed-out clients as bare
+            # exceptions (no proxy); non-OK EvaluateRes tuples carry a proxy.
+            # Unconfirmed stores are derived directly from dispatched_stores minus
+            # responded_stores, plus any tuple-attributed failure store IDs.
+            tuple_failure_sids: set[str] = set()
+            for fail_item in failures:
+                if isinstance(fail_item, tuple) and len(fail_item) >= 1:
+                    f_key = self._proxy_key(fail_item[0])
+                    f_sid = (
+                        self._proxy_to_store.get(f_key)
+                        or passed_cid_map.get(f_key)
+                        or f_key
+                    )
+                    if f_sid:
+                        tuple_failure_sids.add(str(f_sid))
+
+            responded_set = set(responded_stores)
+            committed_stores = sorted(set(confirmed_promote_stores))
+            rejected_stores = sorted(set(rejected_commit_stores))
+            unexpected_committed_stores = sorted(
+                set(confirmed_promote_stores) - expected_stores
+            )
+            if promote_was_dispatched:
+                unconfirmed_stores = sorted(
+                    (dispatched_stores - responded_set)
+                    | (tuple_failure_sids - responded_set)
+                )
+                missing_stores: List[str] = []
+            else:
+                unconfirmed_stores = []
+                missing_stores = sorted(expected_stores - responded_set)
+            expected_stores_sorted = sorted(expected_stores)
+
             committed_all = (
                 commit_verdict == "PROMOTE"
                 and self._last_promoted_round == target_round
                 and len(failures) == 0
-                and len(unique_confirmed) == len(confirmed_stores)
+                and len(duplicate_commit_sids) == 0
                 and len(expected_stores) >= max(int(self.min_evaluate_clients), 1)
-                and unique_confirmed == expected_stores
-                and all(
-                    str((r.metrics or {}).get("consensus_verdict", "")).upper()
-                    == "PROMOTE"
-                    for _, r in results
+                and set(committed_stores) == expected_stores
+                and len(rejected_commit_stores) == 0
+            )
+            commit_indeterminate = (
+                not committed_all
+                and commit_verdict == "PROMOTE"
+                and (
+                    len(unconfirmed_stores) > 0
+                    or (promote_was_dispatched and len(failures) > 0)
                 )
             )
+            partial_commit = (
+                not committed_all
+                and not commit_indeterminate
+                and commit_verdict == "PROMOTE"
+                and len(committed_stores) > 0
+            )
+            duplicate_committed_stores = sorted(set(duplicate_commit_sids))
+            unexpected_commit = (
+                partial_commit
+                and len(expected_stores) > 0
+                and expected_stores.issubset(set(committed_stores))
+                and (
+                    len(unexpected_committed_stores) > 0
+                    or len(duplicate_committed_stores) > 0
+                    or len(rejected_commit_stores) > 0
+                )
+            )
+
             if not committed_all:
-                self._round_verdicts[target_round] = "REJECT"
-                self.last_global_verdict = "REJECT"
+                if commit_indeterminate:
+                    final_verdict = "COMMIT_INDETERMINATE"
+                    commit_status_str = "commit_indeterminate"
+                elif unexpected_commit:
+                    final_verdict = "PARTIAL_COMMIT"
+                    commit_status_str = "unexpected_commit"
+                elif partial_commit:
+                    final_verdict = "PARTIAL_COMMIT"
+                    commit_status_str = "partial_commit"
+                else:
+                    final_verdict = "REJECT"
+                    commit_status_str = (
+                        "commit_failed_rejected"
+                        if commit_verdict == "PROMOTE"
+                        else (
+                            str(
+                                self._fit_failed_rounds[target_round].get(
+                                    "status", "fit_cohort_incomplete"
+                                )
+                            )
+                            if target_round in self._fit_failed_rounds
+                            else "rejected"
+                        )
+                    )
+                self._round_verdicts[target_round] = final_verdict
+                self.last_global_verdict = final_verdict
+                if self._last_promoted_round == target_round:
+                    self._last_promoted_round = int(self._prev_promoted_round)
+                    if self._prev_promoted_global is not None:
+                        self._last_promoted_global = [
+                            a.copy() for a in self._prev_promoted_global
+                        ]
+                        self.current_global = [
+                            a.copy() for a in self._prev_promoted_global
+                        ]
                 if commit_verdict == "PROMOTE":
-                    commit_reject_reason = (
-                        f"promote_commit_incomplete("
-                        f"expected={sorted(expected_stores)},"
-                        f" confirmed={confirmed_stores},"
-                        f" failures={len(failures)},"
+                    commit_reason = (
+                        f"{commit_status_str}("
+                        f"expected={expected_stores_sorted},"
+                        f" committed={committed_stores},"
+                        f" rejected={rejected_stores},"
+                        f" unconfirmed={unconfirmed_stores},"
+                        f" missing={missing_stores},"
+                        f" unexpected={unexpected_committed_stores},"
+                        f" duplicates={duplicate_committed_stores},"
+                        f" rpc_failures={len(failures)},"
                         f" last_promoted_round={self._last_promoted_round})"
                     )
-                    logger.error(
-                        "[ConsensusCommit] Promotion commit incomplete for round %d:"
-                        " %s. Revoking round-%d/ artifacts to REJECT.",
-                        target_round,
-                        commit_reject_reason,
-                        target_round,
-                    )
-                    # Best-effort revoke round-<target>/ metadata + canary FIRST,
+                    if commit_indeterminate:
+                        logger.error(
+                            "[ConsensusCommit] COMMIT_INDETERMINATE for round %d:"
+                            " %d edges confirmed (%s), %d unconfirmed (%s),"
+                            " rejected=%s (%s). Unconfirmed edges may have"
+                            " hot-swapped before reply loss/timeout; recording"
+                            " round-%d/ as commit_indeterminate and keeping"
+                            " promoted/ on the previous adapter.",
+                            target_round,
+                            len(committed_stores),
+                            committed_stores,
+                            len(unconfirmed_stores),
+                            unconfirmed_stores,
+                            rejected_stores,
+                            commit_reason,
+                            target_round,
+                        )
+                    elif unexpected_commit:
+                        logger.error(
+                            "[ConsensusCommit] UNEXPECTED_COMMIT anomaly for round"
+                            " %d (verdict=PARTIAL_COMMIT, status=unexpected_commit):"
+                            " all expected stores %s confirmed PROMOTE, but"
+                            " unexpected/duplicate replies arrived"
+                            " (unexpected_committed_stores=%s,"
+                            " duplicate_committed_stores=%s, rejected_stores=%s,"
+                            " %s). Recording round-%d/ as unexpected_commit and"
+                            " keeping promoted/ on the previous adapter.",
+                            target_round,
+                            expected_stores_sorted,
+                            unexpected_committed_stores,
+                            duplicate_committed_stores,
+                            rejected_stores,
+                            commit_reason,
+                            target_round,
+                        )
+                    elif partial_commit:
+                        logger.error(
+                            "[ConsensusCommit] PARTIAL_COMMIT for round %d:"
+                            " %d edges confirmed (%s) are serving the new adapter"
+                            " while rejected_stores=%s (%s). Recording round-%d/"
+                            " as partial_commit and keeping promoted/ on the"
+                            " previous adapter.",
+                            target_round,
+                            len(committed_stores),
+                            committed_stores,
+                            rejected_stores,
+                            commit_reason,
+                            target_round,
+                        )
+                    else:
+                        logger.error(
+                            "[ConsensusCommit] Promotion commit rejected for round"
+                            " %d (0 edges confirmed, 0 unconfirmed,"
+                            " rejected_stores=%s, pre_dispatch_missing=%s): %s."
+                            " Revoking round-%d/ artifacts to REJECT.",
+                            target_round,
+                            rejected_stores,
+                            missing_stores,
+                            commit_reason,
+                            target_round,
+                        )
+                    # Best-effort update round-<target>/ metadata + canary FIRST,
                     # then consensus_verdict.json LAST (strict verdict-last order).
                     pending_target = self._pending_round_artifacts.get(target_round)
                     v_ctx_target = self._round_verdict_context.get(target_round)
@@ -1911,11 +2574,56 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                         else f"{self.gcs_bucket_prefix}/round-{target_round}"
                     )
                     if pending_target is not None:
-                        pending_target["metadata"]["status"] = "commit_failed_rejected"
-                        pending_target["metadata"]["canary_verdict"] = "REJECT"
-                        pending_target["metadata"][
-                            "commit_reject_reason"
-                        ] = commit_reject_reason
+                        pending_target["metadata"]["status"] = commit_status_str
+                        pending_target["metadata"]["canary_verdict"] = final_verdict
+                        pending_target["metadata"]["commit_status"] = commit_status_str
+                        pending_target["metadata"]["committed_stores"] = list(
+                            committed_stores
+                        )
+                        pending_target["metadata"]["rejected_stores"] = list(
+                            rejected_stores
+                        )
+                        pending_target["metadata"]["unconfirmed_stores"] = list(
+                            unconfirmed_stores
+                        )
+                        if missing_stores:
+                            pending_target["metadata"]["missing_stores"] = list(
+                                missing_stores
+                            )
+                        else:
+                            pending_target["metadata"].pop("missing_stores", None)
+                        pending_target["metadata"].pop("failed_stores", None)
+                        pending_target["metadata"]["expected_stores"] = list(
+                            expected_stores_sorted
+                        )
+                        pending_target["metadata"]["unexpected_committed_stores"] = (
+                            list(unexpected_committed_stores)
+                        )
+                        if duplicate_committed_stores:
+                            pending_target["metadata"]["duplicate_committed_stores"] = (
+                                list(duplicate_committed_stores)
+                            )
+                        else:
+                            pending_target["metadata"].pop(
+                                "duplicate_committed_stores", None
+                            )
+                        pending_target["metadata"]["promoted_aliases_updated"] = False
+                        if commit_indeterminate:
+                            pending_target["metadata"][
+                                "commit_indeterminate_reason"
+                            ] = commit_reason
+                        elif unexpected_commit:
+                            pending_target["metadata"][
+                                "unexpected_commit_reason"
+                            ] = commit_reason
+                        elif partial_commit:
+                            pending_target["metadata"][
+                                "partial_commit_reason"
+                            ] = commit_reason
+                        else:
+                            pending_target["metadata"][
+                                "commit_reject_reason"
+                            ] = commit_reason
                         with open(
                             pending_target["metadata_path"], "w", encoding="utf-8"
                         ) as f_meta:
@@ -1927,8 +2635,9 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                             )
                         except Exception as rb_exc:
                             logger.warning(
-                                "Best-effort commit-reject metadata overwrite"
+                                "Best-effort %s metadata overwrite"
                                 " failed for %s/metadata.json: %s",
+                                commit_status_str,
                                 gcs_target_prefix,
                                 rb_exc,
                             )
@@ -1939,7 +2648,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                             canary_path=target_canary_path,
                             consensus_path=target_consensus_path,
                             server_round=target_round,
-                            verdict_str="REJECT",
+                            verdict_str=final_verdict,
                             passed_bool=False,
                             stores_passed=list(v_ctx_target["stores_passed"]),
                             stores_rejected=list(v_ctx_target["stores_rejected"]),
@@ -1950,7 +2659,20 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                             num_stores_evaluated=int(
                                 v_ctx_target["num_stores_evaluated"]
                             ),
-                            err_msg=commit_reject_reason,
+                            err_msg=commit_reason,
+                            commit_status=commit_status_str,
+                            committed_stores=committed_stores,
+                            rejected_stores=rejected_stores,
+                            unconfirmed_stores=unconfirmed_stores,
+                            missing_stores=missing_stores if missing_stores else None,
+                            expected_stores=expected_stores_sorted,
+                            unexpected_committed_stores=unexpected_committed_stores,
+                            duplicate_committed_stores=(
+                                duplicate_committed_stores
+                                if duplicate_committed_stores
+                                else None
+                            ),
+                            promoted_aliases_updated=False,
                         )
                         if target_canary_path:
                             try:
@@ -1960,8 +2682,9 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                                 )
                             except Exception as rb_exc:
                                 logger.warning(
-                                    "Best-effort commit-reject canary overwrite"
+                                    "Best-effort %s canary overwrite"
                                     " failed for %s/canary.json: %s",
+                                    commit_status_str,
                                     gcs_target_prefix,
                                     rb_exc,
                                 )
@@ -1973,12 +2696,17 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                                 )
                             except Exception as rb_exc:
                                 logger.warning(
-                                    "Best-effort commit-reject consensus_verdict"
+                                    "Best-effort %s consensus_verdict"
                                     " overwrite failed for"
                                     " %s/consensus_verdict.json: %s",
+                                    commit_status_str,
                                     gcs_target_prefix,
                                     rb_exc,
                                 )
+            else:
+                final_verdict = "PROMOTE"
+                commit_status_str = "committed"
+
             alias_publish_status = "skipped"
             alias_publish_error = ""
             alias_publish_attempts = 0
@@ -2007,22 +2735,102 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                         self.gcs_bucket_prefix,
                         target_round,
                     )
-            final_verdict = "PROMOTE" if committed_all else "REJECT"
             try:
                 commit_obs_updates: Dict[str, Any] = {
                     "current_round": int(target_round),
                     "worker_active": {"aggregate": 0},
-                    "canary_promotions_delta": (
-                        {"PROMOTE": 1} if committed_all else {"REJECT": 1}
-                    ),
+                    "canary_promotions_delta": {final_verdict: 1},
                 }
                 if alias_publish_status == "failed":
                     commit_obs_updates["alias_publish_failures_delta"] = 1
+                if partial_commit:
+                    commit_obs_updates["partial_commits_delta"] = 1
+                if commit_indeterminate:
+                    commit_obs_updates["indeterminate_commits_delta"] = 1
                 _obs.update_metrics_state(
                     updates=commit_obs_updates,
                     store_id="global",
                     cluster_name=None,
                 )
+                if commit_indeterminate:
+                    _obs.emit_cloud_log(
+                        event_type="PROMOTE_COMMIT_INDETERMINATE",
+                        message=(
+                            f"SuperLink Round {target_round} promote_commit ended"
+                            f" in COMMIT_INDETERMINATE: {len(committed_stores)}"
+                            f" edges confirmed ({committed_stores}),"
+                            f" {len(unconfirmed_stores)} unconfirmed"
+                            f" ({unconfirmed_stores}), rejected={rejected_stores};"
+                            " unconfirmed edges may have hot-swapped; promoted/"
+                            " kept on previous adapter."
+                        ),
+                        severity="ERROR",
+                        component="flwr-superlink",
+                        server_round=int(target_round),
+                        store_id="global",
+                        cluster_name=None,
+                        scope="fleet-consensus",
+                        metrics={
+                            "promotion_committed": 0,
+                            "commit_indeterminate": 1,
+                            "partial_commit": 0,
+                            "promoted_aliases_updated": 0,
+                            "committed_stores": committed_stores,
+                            "rejected_stores": rejected_stores,
+                            "unconfirmed_stores": unconfirmed_stores,
+                            "expected_stores": expected_stores_sorted,
+                            "unexpected_committed_stores": unexpected_committed_stores,
+                            "failures": len(failures),
+                        },
+                        extra_labels={
+                            "commit_status": "commit_indeterminate",
+                            "committed_stores": ",".join(committed_stores),
+                            "rejected_stores": ",".join(rejected_stores),
+                            "unconfirmed_stores": ",".join(unconfirmed_stores),
+                        },
+                    )
+                if partial_commit:
+                    _obs.emit_cloud_log(
+                        event_type="PROMOTE_PARTIAL_COMMIT",
+                        message=(
+                            f"SuperLink Round {target_round} promote_commit ended"
+                            f" in PARTIAL_COMMIT (status={commit_status_str}):"
+                            f" {len(committed_stores)} edges confirmed"
+                            f" ({committed_stores}),"
+                            f" unexpected_committed_stores={unexpected_committed_stores},"
+                            f" duplicate_committed_stores={duplicate_committed_stores},"
+                            f" rejected_stores={rejected_stores}; promoted/ kept"
+                            " on previous adapter."
+                        ),
+                        severity="ERROR",
+                        component="flwr-superlink",
+                        server_round=int(target_round),
+                        store_id="global",
+                        cluster_name=None,
+                        scope="fleet-consensus",
+                        metrics={
+                            "promotion_committed": 0,
+                            "partial_commit": 1,
+                            "unexpected_commit": 1 if unexpected_commit else 0,
+                            "commit_indeterminate": 0,
+                            "promoted_aliases_updated": 0,
+                            "committed_stores": committed_stores,
+                            "rejected_stores": rejected_stores,
+                            "unconfirmed_stores": unconfirmed_stores,
+                            "expected_stores": expected_stores_sorted,
+                            "unexpected_committed_stores": unexpected_committed_stores,
+                            "duplicate_committed_stores": duplicate_committed_stores,
+                            "failures": len(failures),
+                        },
+                        extra_labels={
+                            "commit_status": commit_status_str,
+                            "committed_stores": ",".join(committed_stores),
+                            "rejected_stores": ",".join(rejected_stores),
+                            "unexpected_committed_stores": ",".join(
+                                unexpected_committed_stores
+                            ),
+                        },
+                    )
                 if alias_publish_status == "failed":
                     _obs.emit_cloud_log(
                         event_type="ALIAS_PUBLISH_FAILED",
@@ -2040,7 +2848,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                         metrics={
                             "promotion_committed": 1,
                             "alias_publish_attempts": int(alias_publish_attempts),
-                            "stores_confirmed": len(unique_confirmed),
+                            "stores_confirmed": len(committed_stores),
                         },
                     )
                 _obs.emit_cloud_log(
@@ -2049,10 +2857,22 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                         f"SuperLink Round {target_round} promote_commit"
                         f" verdict={final_verdict}"
                         f" (promotion_committed={1 if committed_all else 0},"
-                        f" stores_confirmed={len(unique_confirmed)},"
+                        f" partial_commit={1 if partial_commit else 0},"
+                        f" commit_indeterminate={1 if commit_indeterminate else 0},"
+                        f" committed_stores={committed_stores},"
+                        f" rejected_stores={rejected_stores},"
+                        f" unconfirmed_stores={unconfirmed_stores},"
                         f" alias_publish_status={alias_publish_status})"
                     ),
-                    severity="INFO" if committed_all else "WARNING",
+                    severity=(
+                        "INFO"
+                        if committed_all
+                        else (
+                            "ERROR"
+                            if (partial_commit or commit_indeterminate)
+                            else "WARNING"
+                        )
+                    ),
                     component="flwr-superlink",
                     server_round=int(target_round),
                     store_id="global",
@@ -2060,7 +2880,10 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                     scope="fleet-consensus",
                     metrics={
                         "promotion_committed": 1 if committed_all else 0,
-                        "stores_confirmed": len(unique_confirmed),
+                        "partial_commit": 1 if partial_commit else 0,
+                        "commit_indeterminate": 1 if commit_indeterminate else 0,
+                        "stores_confirmed": len(committed_stores),
+                        "unconfirmed_count": len(unconfirmed_stores),
                         "failures": len(failures),
                     },
                 )
@@ -2071,10 +2894,19 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                 )
             ret_metrics: Dict[str, Scalar] = {
                 "verdict": final_verdict,
+                "commit_status": commit_status_str,
                 "evaluation_phase": "promote_commit",
                 "target_round": target_round,
                 "promotion_committed": 1 if committed_all else 0,
-                "stores_confirmed": len(unique_confirmed),
+                "partial_commit": 1 if partial_commit else 0,
+                "unexpected_commit": 1 if unexpected_commit else 0,
+                "commit_indeterminate": 1 if commit_indeterminate else 0,
+                "stores_confirmed": len(committed_stores),
+                "committed_stores": ",".join(committed_stores),
+                "rejected_stores": ",".join(rejected_stores),
+                "unconfirmed_stores": ",".join(unconfirmed_stores),
+                "unexpected_committed_stores": ",".join(unexpected_committed_stores),
+                "duplicate_committed_stores": ",".join(duplicate_committed_stores),
                 "failures": len(failures),
                 "alias_publish_status": alias_publish_status,
                 "alias_publish_attempts": int(alias_publish_attempts),
@@ -2091,6 +2923,7 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         canary_records = []
         seen_store_ids: set[str] = set()
         duplicate_store_ids: List[str] = []
+        passed_cids: Dict[str, str] = {}
         client_faithfulness_scores: List[float] = []
         min_quorum = max(int(self.min_evaluate_clients), 1)
         all_passed = len(failures) == 0
@@ -2111,11 +2944,15 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
             sid = str(m.get("store_id", client_proxy.cid)).strip() or str(
                 client_proxy.cid
             )
+            pkey = self._proxy_key(client_proxy)
+            self._proxy_to_store[pkey] = sid
             if sid in seen_store_ids:
                 duplicate_store_ids.append(sid)
                 all_passed = False
             else:
                 seen_store_ids.add(sid)
+                if c_pass == 1 and pkey:
+                    passed_cids[pkey] = sid
             if c_pass != 1:
                 all_passed = False
             raw_faith = m.get("faithfulness_score", m.get("mean_faithfulness", 0.0))
@@ -2185,6 +3022,28 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         gcs_promoted_prefix = f"{self.gcs_bucket_prefix}/promoted"
         pending = self._pending_round_artifacts.get(server_round)
         publish_error = ""
+        # S-6 / S-7 defense-in-depth: never allow canary aggregate_evaluate to
+        # promote a round whose fit failed closed or staged no candidate artifact.
+        if server_round in self._fit_failed_rounds:
+            all_passed = False
+            publish_error = str(
+                self._fit_failed_rounds[server_round].get(
+                    "reason", "fit_cohort_incomplete"
+                )
+            )
+            logger.error(
+                "Round %d Canary Gate forced REJECT (fit failed closed: %s).",
+                server_round,
+                publish_error,
+            )
+        elif server_round in self._fit_dispatched_rounds and pending is None:
+            all_passed = False
+            publish_error = "no_candidate_staged"
+            logger.error(
+                "Round %d Canary Gate forced REJECT (no_candidate_staged: fit"
+                " completed without staging a candidate adapter).",
+                server_round,
+            )
         # In server-driven commit mode (num_training_rounds is set), defer
         # GCS promoted/ and adapters/global/v1.0-federated/ publication until
         # the final promote_commit round confirms all edge stores committed.
@@ -2201,6 +3060,8 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
         uploaded_metadata_uris: List[str] = []
         uploaded_canary_uris: List[str] = []
         uploaded_verdict_uris: List[str] = []
+        effective_stores_passed = list(stores_passed)
+        effective_stores_rejected = list(stores_rejected)
         if all_passed:
             self._write_local_verdict_files(
                 canary_path=canary_path,
@@ -2433,49 +3294,120 @@ class FedLoRAStrategy(fl.server.strategy.FedAvg):
                             rb_exc,
                         )
         else:
+            fit_fail_meta = self._fit_failed_rounds.get(server_round)
+            is_fit_fail_eval = (
+                fit_fail_meta is not None or publish_error == "no_candidate_staged"
+            )
+            reject_status = (
+                str(fit_fail_meta.get("status", "fit_cohort_incomplete"))
+                if fit_fail_meta is not None
+                else (
+                    "no_candidate_staged"
+                    if publish_error == "no_candidate_staged"
+                    else "rejected"
+                )
+            )
+            effective_stores_passed = [] if is_fit_fail_eval else stores_passed
+            effective_stores_rejected = [] if is_fit_fail_eval else stores_rejected
+            effective_fit_returned = (
+                list(fit_fail_meta.get("stores_returned", []))
+                if fit_fail_meta is not None
+                else ([] if is_fit_fail_eval else None)
+            )
+            effective_fit_missing = (
+                list(fit_fail_meta.get("stores_missing", []))
+                if fit_fail_meta is not None
+                else ([] if is_fit_fail_eval else None)
+            )
+            reject_meta_path = os.path.join(ckpt_dir, "metadata.json")
+            if pending:
+                pending["metadata"]["status"] = reject_status
+                pending["metadata"]["canary_verdict"] = "REJECT"
+                pending["metadata"]["promoted_aliases_updated"] = False
+                if publish_error:
+                    pending["metadata"]["reason"] = publish_error
+                with open(pending["metadata_path"], "w", encoding="utf-8") as f_rm:
+                    json.dump(pending["metadata"], f_rm, indent=2)
+                reject_meta_path = str(pending["metadata_path"])
+            else:
+                reject_meta: Dict[str, Any] = {
+                    "flwr_run_id": self.flwr_run_id,
+                    "aggregation_session_id": self.aggregation_session_id,
+                    "run_id": self.run_id,
+                    "round": int(server_round),
+                    "status": reject_status,
+                    "canary_verdict": "REJECT",
+                    "promoted_aliases_updated": False,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+                if publish_error:
+                    reject_meta["reason"] = publish_error
+                if effective_fit_returned is not None:
+                    reject_meta["fit_stores_returned"] = effective_fit_returned
+                if effective_fit_missing is not None:
+                    reject_meta["fit_stores_missing"] = effective_fit_missing
+                with open(reject_meta_path, "w", encoding="utf-8") as f_rm:
+                    json.dump(reject_meta, f_rm, indent=2)
             self._write_local_verdict_files(
                 canary_path=canary_path,
                 consensus_path=consensus_path,
                 server_round=server_round,
                 verdict_str="REJECT",
                 passed_bool=False,
-                stores_passed=stores_passed,
-                stores_rejected=stores_rejected,
+                stores_passed=effective_stores_passed,
+                stores_rejected=effective_stores_rejected,
                 duplicate_store_ids=duplicate_store_ids,
-                canary_records=canary_records,
-                num_stores_evaluated=len(seen_store_ids),
+                canary_records=[] if is_fit_fail_eval else canary_records,
+                num_stores_evaluated=0 if is_fit_fail_eval else len(seen_store_ids),
+                err_msg=publish_error,
+                commit_status=reject_status if is_fit_fail_eval else "",
+                fit_stores_returned=effective_fit_returned,
+                fit_stores_missing=effective_fit_missing,
+                promoted_aliases_updated=False,
             )
-            try:
-                upload_file_to_gcs(canary_path, f"{gcs_round_prefix}/canary.json")
-                upload_file_to_gcs(
-                    consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Could not upload REJECT consensus_verdict.json for round %d to %s: %s",
-                    server_round,
-                    gcs_round_prefix,
-                    exc,
-                )
+            for lp, uri in (
+                (reject_meta_path, f"{gcs_round_prefix}/metadata.json"),
+                (canary_path, f"{gcs_round_prefix}/canary.json"),
+                (consensus_path, f"{gcs_round_prefix}/consensus_verdict.json"),
+            ):
+                try:
+                    upload_file_to_gcs(lp, uri)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not upload REJECT artifact %s for round %d: %s",
+                        uri,
+                        server_round,
+                        exc,
+                    )
 
         verdict = "PROMOTE" if all_passed else "REJECT"
         self.last_global_verdict = verdict
-        self._last_stores_passed = list(stores_passed)
-        self._last_stores_rejected = list(stores_rejected)
+        self._last_stores_passed = list(effective_stores_passed)
+        self._last_stores_rejected = list(effective_stores_rejected)
         self._round_verdicts[server_round] = verdict
-        self._round_stores[server_round] = (list(stores_passed), list(stores_rejected))
+        self._round_stores[server_round] = (
+            list(effective_stores_passed),
+            list(effective_stores_rejected),
+        )
+        self._round_passed_cids[server_round] = dict(passed_cids) if all_passed else {}
         self._round_verdict_context[server_round] = {
             "canary_path": canary_path,
             "consensus_path": consensus_path,
             "gcs_round_prefix": gcs_round_prefix,
-            "stores_passed": list(stores_passed),
-            "stores_rejected": list(stores_rejected),
+            "stores_passed": list(effective_stores_passed),
+            "stores_rejected": list(effective_stores_rejected),
             "duplicate_store_ids": list(duplicate_store_ids),
             "canary_records": list(canary_records),
             "num_stores_evaluated": len(seen_store_ids),
         }
 
         if all_passed:
+            self._prev_promoted_round = int(self._last_promoted_round)
+            self._prev_promoted_global = (
+                [a.copy() for a in self._last_promoted_global]
+                if self._last_promoted_global is not None
+                else None
+            )
             self._last_promoted_round = int(server_round)
             if self.current_global is not None:
                 self._last_promoted_global = [a.copy() for a in self.current_global]
@@ -2637,11 +3569,23 @@ def server_fn(context: Context) -> ServerAppComponents:
         run_cfg.get("enable-dp-clipping", run_cfg.get("enable_dp_clipping", False)),
         default=False,
     )
+    raw_round_timeout = run_cfg.get(
+        "round-timeout-sec", run_cfg.get("round_timeout_sec", 600.0)
+    )
+    if raw_round_timeout is None or str(raw_round_timeout).strip().lower() in (
+        "",
+        "none",
+        "null",
+    ):
+        round_timeout_sec: Optional[float] = None
+    else:
+        parsed_round_timeout = float(raw_round_timeout)
+        round_timeout_sec = parsed_round_timeout if parsed_round_timeout > 0.0 else None
     logger.info(
         "Initializing ServerApp with flwr_run_id='%s', mode='%s', num_rounds=%d,"
         " min_clients=%d, aggregation_mode='%s', trim_quantile=%.2f,"
         " residual_gamma=%.2f, gains=(%.2f, %.2f), target_norm=%.2f,"
-        " clipping_norm=%.2f",
+        " clipping_norm=%.2f, round_timeout=%s",
         flwr_run_id,
         mode,
         num_rounds,
@@ -2653,6 +3597,7 @@ def server_fn(context: Context) -> ServerAppComponents:
         pre_merge_gain_large,
         energy_balance_target_norm,
         clipping_norm,
+        f"{round_timeout_sec:.1f}s" if round_timeout_sec is not None else "None",
     )
     fit_config_fn = make_fit_config_fn(run_cfg)
     eval_config_fn = make_evaluate_config_fn(run_cfg)
@@ -2665,7 +3610,7 @@ def server_fn(context: Context) -> ServerAppComponents:
             on_fit_config_fn=fit_config_fn,
             on_evaluate_config_fn=eval_config_fn,
         )
-        config = ServerConfig(num_rounds=1)
+        config = ServerConfig(num_rounds=1, round_timeout=round_timeout_sec)
     else:
         init_params = ndarrays_to_parameters(make_zero_lora_b_arrays())
         base_strategy = SubspaceFedLoraStrategy(
@@ -2711,7 +3656,9 @@ def server_fn(context: Context) -> ServerAppComponents:
         else:
             strategy = base_strategy
         # +1 final promotion-sync round (configure_fit returns [], configure_evaluate commits authoritative server verdict)
-        config = ServerConfig(num_rounds=num_rounds + 1)
+        config = ServerConfig(
+            num_rounds=num_rounds + 1, round_timeout=round_timeout_sec
+        )
     return ServerAppComponents(strategy=strategy, config=config)
 
 

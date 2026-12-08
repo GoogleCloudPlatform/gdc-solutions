@@ -639,6 +639,7 @@ class FlowerHardeningTest(unittest.TestCase):
                     "lora_alpha": 64,
                     "canary_gate": False,
                     "global_consensus_verdict": "PROMOTE",
+                    "stores_passed": "1",
                 },
             )
             self.assertEqual(metrics["lora_alpha"], 64)
@@ -1470,12 +1471,14 @@ class FlowerHardeningTest(unittest.TestCase):
             # Store 1 passes locally, but consensus_verdict.json says REJECT ->
             # Store 1 blocks candidate promotion, cleans candidate_dir, and
             # PRESERVES Round-1 committed promoted_dir and global_dir (D3 rollback safety)!
-            r1_promoted_cfg = open(
+            with open(
                 os.path.join(promoted_dir, "adapter_config.json"), "r", encoding="utf-8"
-            ).read()
-            r1_global_cfg = open(
+            ) as f_rp:
+                r1_promoted_cfg = f_rp.read()
+            with open(
                 os.path.join(global_dir, "adapter_config.json"), "r", encoding="utf-8"
-            ).read()
+            ) as f_rg:
+                r1_global_cfg = f_rg.read()
             loss_r, _, metrics_r = client.evaluate(
                 [np.ones((4, 4), dtype=np.float32)],
                 {
@@ -1498,22 +1501,18 @@ class FlowerHardeningTest(unittest.TestCase):
             self.assertTrue(
                 os.path.exists(os.path.join(global_dir, "adapter_config.json"))
             )
-            self.assertEqual(
-                open(
-                    os.path.join(promoted_dir, "adapter_config.json"),
-                    "r",
-                    encoding="utf-8",
-                ).read(),
-                r1_promoted_cfg,
-            )
-            self.assertEqual(
-                open(
-                    os.path.join(global_dir, "adapter_config.json"),
-                    "r",
-                    encoding="utf-8",
-                ).read(),
-                r1_global_cfg,
-            )
+            with open(
+                os.path.join(promoted_dir, "adapter_config.json"),
+                "r",
+                encoding="utf-8",
+            ) as f_rp2:
+                self.assertEqual(f_rp2.read(), r1_promoted_cfg)
+            with open(
+                os.path.join(global_dir, "adapter_config.json"),
+                "r",
+                encoding="utf-8",
+            ) as f_rg2:
+                self.assertEqual(f_rg2.read(), r1_global_cfg)
 
     def test_lazy_eval_zero_pytorch_model_load(self):
         """Verifies evaluate() fails closed without a canonical template and exports 140-key safetensors with 0 PyTorch model loads when template is present."""
@@ -3049,7 +3048,8 @@ class FlowerHardeningTest(unittest.TestCase):
                 state_file=sf,
                 prom_file=pf,
             )
-            prom_s3 = open(pf, "r", encoding="utf-8").read()
+            with open(pf, "r", encoding="utf-8") as f_s3p:
+                prom_s3 = f_s3p.read()
             self.assertIn(
                 'fed_lora_current_round{scope="store-3",store_id="store-3",cluster_name="edge-3"} 1',
                 prom_s3,
@@ -3461,10 +3461,14 @@ class FlowerHardeningTest(unittest.TestCase):
             )
         self.assertEqual(loss_c, 1.0)
         self.assertEqual(agg_c["promotion_committed"], 0)
-        self.assertEqual(agg_c["verdict"], "REJECT")
+        self.assertEqual(agg_c["commit_indeterminate"], 1)
+        self.assertEqual(agg_c["partial_commit"], 0)
+        self.assertEqual(agg_c["verdict"], "COMMIT_INDETERMINATE")
+        self.assertEqual(agg_c["commit_status"], "commit_indeterminate")
+        self.assertEqual(agg_c["committed_stores"], "1,2")
         self.assertEqual(agg_c["failures"], 1)
-        self.assertEqual(strat._round_verdicts[1], "REJECT")
-        self.assertEqual(strat.last_global_verdict, "REJECT")
+        self.assertEqual(strat._round_verdicts[1], "COMMIT_INDETERMINATE")
+        self.assertEqual(strat.last_global_verdict, "COMMIT_INDETERMINATE")
         self.assertFalse(
             any("/promoted/" in u or "/adapters/global/" in u for u in uploaded_uris),
             f"promoted/ aliases must not be published when commit round has failures: {uploaded_uris}",
@@ -3473,10 +3477,11 @@ class FlowerHardeningTest(unittest.TestCase):
             "gs://unit-test-bucket/checkpoints/round-1/consensus_verdict.json"
         )
         self.assertEqual(uploaded_uris[-1], revoked_r1_uri)
-        self.assertEqual(
-            json.loads(uploaded_blobs[revoked_r1_uri].decode("utf-8"))["verdict"],
-            "REJECT",
-        )
+        r1_doc = json.loads(uploaded_blobs[revoked_r1_uri].decode("utf-8"))
+        self.assertEqual(r1_doc["verdict"], "COMMIT_INDETERMINATE")
+        self.assertEqual(r1_doc["status"], "commit_indeterminate")
+        self.assertEqual(r1_doc["committed_stores"], ["1", "2"])
+        self.assertNotIn("failed_stores", r1_doc)
 
     def test_b26_publish_order_and_mid_sequence_gcs_failure_no_promote_remains(self):
         """Verifies Batch 26 item (1): weights/config/metadata/canary precede consensus_verdict.json, and mid-sequence GCS failures leave zero PROMOTE verdicts."""
@@ -3542,17 +3547,20 @@ class FlowerHardeningTest(unittest.TestCase):
             }
 
         def _assert_no_promote_in_gcs(
-            blobs: dict[str, bytes], *, skip_prefixes: tuple[str, ...] = ()
+            blobs: dict[str, bytes],
+            *,
+            skip_prefixes: tuple[str, ...] = (),
+            expected_verdict: str = "REJECT",
         ) -> None:
             for uri, raw in blobs.items():
                 if any(p in uri for p in skip_prefixes):
                     continue
                 if uri.endswith("consensus_verdict.json"):
                     doc = json.loads(raw.decode("utf-8"))
-                    self.assertNotEqual(
+                    self.assertEqual(
                         doc.get("verdict"),
-                        "PROMOTE",
-                        msg=f"Stale PROMOTE verdict left in GCS at {uri}: {doc}",
+                        expected_verdict,
+                        msg=f"Unexpected verdict in GCS at {uri}: {doc}",
                     )
                 elif uri.endswith("metadata.json"):
                     doc = json.loads(raw.decode("utf-8"))
@@ -3561,17 +3569,17 @@ class FlowerHardeningTest(unittest.TestCase):
                         "promoted",
                         msg=f"Stale promoted status left in GCS at {uri}: {doc}",
                     )
-                    self.assertNotEqual(
+                    self.assertEqual(
                         doc.get("canary_verdict"),
-                        "PROMOTE",
-                        msg=f"Stale PROMOTE canary_verdict left in GCS at {uri}: {doc}",
+                        expected_verdict,
+                        msg=f"Unexpected canary_verdict in GCS at {uri}: {doc}",
                     )
                 elif uri.endswith("canary.json"):
                     doc = json.loads(raw.decode("utf-8"))
-                    self.assertNotEqual(
+                    self.assertEqual(
                         doc.get("verdict"),
-                        "PROMOTE",
-                        msg=f"Stale PROMOTE canary.json left in GCS at {uri}: {doc}",
+                        expected_verdict,
+                        msg=f"Unexpected canary.json verdict in GCS at {uri}: {doc}",
                     )
                     self.assertFalse(
                         bool(doc.get("all_passed", False)),
@@ -3925,8 +3933,12 @@ class FlowerHardeningTest(unittest.TestCase):
                     ].decode("utf-8")
                 )
                 self.assertEqual(r1_v_doc["verdict"], "PROMOTE")
-                # Touched alias prefixes (promoted/ and adapters/global/) never retain PROMOTE
-                _assert_no_promote_in_gcs(blobs_cf, skip_prefixes=("/round-1/",))
+                # Touched alias prefixes (promoted/ and adapters/global/) must record ALIAS_PUBLISH_FAILED (never PROMOTE or PENDING)
+                _assert_no_promote_in_gcs(
+                    blobs_cf,
+                    skip_prefixes=("/round-1/",),
+                    expected_verdict="ALIAS_PUBLISH_FAILED",
+                )
 
     def test_b26_multiround_trailing_reject_skipped_eval_and_promoted_alignment(self):
         """Verifies Batch 26 item (4): trailing REJECT & skipped aggregate_evaluate fail closed and keep GCS promoted/ aligned with final edge commit."""
@@ -4699,6 +4711,8 @@ class FlowerHardeningTest(unittest.TestCase):
             strat_skip.current_global[0], np.full((4, 4), 1.0, dtype=np.float32)
         )
 
+        # Simulate Round 3 aggregate_fit staging a candidate before canary_stage
+        strat_skip._pending_round_artifacts[3] = {"metadata": {"round": 3}}
         canary_eval_r3 = strat_skip.configure_evaluate(
             3, ndarrays_to_parameters([np.full((4, 4), 8.0, dtype=np.float32)]), cm
         )
@@ -4709,7 +4723,8 @@ class FlowerHardeningTest(unittest.TestCase):
             canary_eval_r3[0][1].config["prev_round_global_verdict"], "REJECT"
         )
 
-        # (b) commit_params and committed_all pin _last_promoted_round == target_round
+        # (b) commit verdict, commit_params, and committed_all pin _last_promoted_round == target_round
+        #     AND _last_promoted_global is not None
         strat_cp = serverapp.FedLoRAStrategy(
             num_training_rounds=2,
             min_fit_clients=2,
@@ -4720,6 +4735,7 @@ class FlowerHardeningTest(unittest.TestCase):
         )
         strat_cp._round_verdicts[2] = "PROMOTE"
         strat_cp._round_stores[2] = (["1", "2"], [])
+        strat_cp._round_passed_cids[2] = {"cid-1": "1", "cid-2": "2"}
         strat_cp._last_promoted_round = 1  # stale: does not match target_round=2!
         strat_cp._last_promoted_global = [np.full((4, 4), 1.0, dtype=np.float32)]
 
@@ -4727,30 +4743,69 @@ class FlowerHardeningTest(unittest.TestCase):
             [np.full((4, 4), 7.0, dtype=np.float32)]
         )
         commit_ins_stale = strat_cp.configure_evaluate(3, fallback_params, cm)
+        self.assertEqual(
+            commit_ins_stale[0][1].config["global_consensus_verdict"], "REJECT"
+        )
         np.testing.assert_allclose(
             parameters_to_ndarrays(commit_ins_stale[0][1].parameters)[0],
             np.full((4, 4), 7.0, dtype=np.float32),
         )
-        loss_stale, agg_stale = strat_cp.aggregate_evaluate(
-            3, [(cp1, _confirm("1")), (cp2, _confirm("2"))], []
+        # When clients follow the dispatched REJECT verdict (0 edges committed) -> REJECT
+        loss_stale_rej, agg_stale_rej = strat_cp.aggregate_evaluate(
+            3,
+            [
+                (cp1, _confirm("1", verdict="REJECT")),
+                (cp2, _confirm("2", verdict="REJECT")),
+            ],
+            [],
         )
-        self.assertEqual(loss_stale, 1.0)
-        self.assertEqual(agg_stale["promotion_committed"], 0)
-        self.assertEqual(agg_stale["alias_publish_status"], "skipped")
+        self.assertEqual(loss_stale_rej, 1.0)
+        self.assertEqual(agg_stale_rej["promotion_committed"], 0)
+        self.assertEqual(agg_stale_rej["verdict"], "REJECT")
+        self.assertEqual(agg_stale_rej["alias_publish_status"], "skipped")
         self.assertEqual(strat_cp._round_verdicts[2], "REJECT")
 
-        # Once _round_verdicts[2] == PROMOTE and _last_promoted_round == target_round (2),
-        # configure_evaluate dispatches _last_promoted_global
+        # Direct aggregate_evaluate guard (kills M20): even if clients sent PROMOTE
+        # confirmations, stale _last_promoted_round != target_round MUST block committed_all!
+        strat_cp._round_verdicts[2] = "PROMOTE"
+        strat_cp._last_promoted_round = 1
+        strat_cp._commit_promote_dispatched[2] = True
+        loss_stale_agg, agg_stale_agg = strat_cp.aggregate_evaluate(
+            3,
+            [(cp1, _confirm("1")), (cp2, _confirm("2"))],
+            [],
+        )
+        self.assertEqual(loss_stale_agg, 1.0)
+        self.assertEqual(agg_stale_agg["promotion_committed"], 0)
+        self.assertEqual(agg_stale_agg["verdict"], "PARTIAL_COMMIT")
+        self.assertEqual(agg_stale_agg["alias_publish_status"], "skipped")
+
+        # Also verify _last_promoted_global is None gates verdict to REJECT even if round matches
         strat_cp._round_verdicts[2] = "PROMOTE"
         strat_cp._last_promoted_round = 2
+        strat_cp._last_promoted_global = None
+        commit_ins_none = strat_cp.configure_evaluate(3, fallback_params, cm)
+        self.assertEqual(
+            commit_ins_none[0][1].config["global_consensus_verdict"], "REJECT"
+        )
+
+        # Once _round_verdicts[2] == PROMOTE, _last_promoted_round == target_round (2),
+        # and _last_promoted_global is not None, configure_evaluate dispatches PROMOTE + _last_promoted_global
+        strat_cp._round_verdicts[2] = "PROMOTE"
+        strat_cp._last_promoted_round = 2
+        strat_cp._last_promoted_global = [np.full((4, 4), 1.0, dtype=np.float32)]
         commit_ins_fresh = strat_cp.configure_evaluate(3, fallback_params, cm)
+        self.assertEqual(
+            commit_ins_fresh[0][1].config["global_consensus_verdict"], "PROMOTE"
+        )
         np.testing.assert_allclose(
             parameters_to_ndarrays(commit_ins_fresh[0][1].parameters)[0],
             np.full((4, 4), 1.0, dtype=np.float32),
         )
 
         # (c) committed_all requires unique_confirmed == set(round_passed) (no missing, no extra,
-        #     no duplicates, all client consensus_verdict == PROMOTE)
+        #     no duplicates, all client consensus_verdict == PROMOTE); when >=1 edge already confirmed
+        #     PROMOTE, incomplete commit records PARTIAL_COMMIT and never publishes promoted/
         def _make_strat_3_after_r1() -> serverapp.FedLoRAStrategy:
             s = serverapp.FedLoRAStrategy(
                 num_training_rounds=1,
@@ -4769,7 +4824,7 @@ class FlowerHardeningTest(unittest.TestCase):
             self.assertEqual(agg_r1["verdict"], "PROMOTE")
             return s
 
-        # Case 1: Store "3" missing even though len({"1","2"}) == 2 >= min_evaluate_clients=2
+        # Case 1: Store "3" unconfirmed (no reply after dispatch) even though len({"1","2"}) == 2 >= min_evaluate_clients=2
         s_miss = _make_strat_3_after_r1()
         uploaded: list[str] = []
         with patch.object(
@@ -4781,15 +4836,20 @@ class FlowerHardeningTest(unittest.TestCase):
                 2, [(cp1, _confirm("1")), (cp2, _confirm("2"))], []
             )
         self.assertEqual(m_miss["promotion_committed"], 0)
-        self.assertEqual(m_miss["verdict"], "REJECT")
+        self.assertEqual(m_miss["commit_indeterminate"], 1)
+        self.assertEqual(m_miss["verdict"], "COMMIT_INDETERMINATE")
+        self.assertEqual(m_miss["committed_stores"], "1,2")
+        self.assertEqual(m_miss["unconfirmed_stores"], "3")
+        self.assertEqual(m_miss["rejected_stores"], "")
         self.assertEqual(m_miss["alias_publish_status"], "skipped")
-        self.assertEqual(s_miss._round_verdicts[1], "REJECT")
-        self.assertEqual(s_miss.last_global_verdict, "REJECT")
+        self.assertEqual(s_miss._round_verdicts[1], "COMMIT_INDETERMINATE")
+        self.assertEqual(s_miss.last_global_verdict, "COMMIT_INDETERMINATE")
+        self.assertEqual(s_miss._last_promoted_round, 0)
         self.assertFalse(
             any("/promoted/" in u or "/adapters/global/" in u for u in uploaded)
         )
 
-        # Case 2: Unexpected extra store "4" present
+        # Case 2: Unexpected extra store "4" present alongside all 3 expected confirmations
         s_extra = _make_strat_3_after_r1()
         uploaded.clear()
         with patch.object(
@@ -4808,12 +4868,16 @@ class FlowerHardeningTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(m_extra["promotion_committed"], 0)
-        self.assertEqual(s_extra._round_verdicts[1], "REJECT")
+        self.assertEqual(m_extra["verdict"], "PARTIAL_COMMIT")
+        self.assertEqual(m_extra["commit_status"], "unexpected_commit")
+        self.assertEqual(m_extra["unexpected_commit"], 1)
+        self.assertEqual(m_extra["unexpected_committed_stores"], "4")
+        self.assertEqual(s_extra._round_verdicts[1], "PARTIAL_COMMIT")
         self.assertFalse(
             any("/promoted/" in u or "/adapters/global/" in u for u in uploaded)
         )
 
-        # Case 3: Substituted unexpected store "4" instead of "3"
+        # Case 3: Substituted unexpected store "4" instead of "3" (store "3" unconfirmed)
         s_sub = _make_strat_3_after_r1()
         uploaded.clear()
         with patch.object(
@@ -4827,7 +4891,9 @@ class FlowerHardeningTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(m_sub["promotion_committed"], 0)
-        self.assertEqual(s_sub._round_verdicts[1], "REJECT")
+        self.assertEqual(m_sub["verdict"], "COMMIT_INDETERMINATE")
+        self.assertEqual(m_sub["unconfirmed_stores"], "3")
+        self.assertEqual(s_sub._round_verdicts[1], "COMMIT_INDETERMINATE")
         self.assertFalse(
             any("/promoted/" in u or "/adapters/global/" in u for u in uploaded)
         )
@@ -4851,12 +4917,16 @@ class FlowerHardeningTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(m_dup["promotion_committed"], 0)
-        self.assertEqual(s_dup._round_verdicts[1], "REJECT")
+        self.assertEqual(m_dup["verdict"], "PARTIAL_COMMIT")
+        self.assertEqual(m_dup["commit_status"], "unexpected_commit")
+        self.assertEqual(m_dup["unexpected_commit"], 1)
+        self.assertEqual(m_dup["duplicate_committed_stores"], "1")
+        self.assertEqual(s_dup._round_verdicts[1], "PARTIAL_COMMIT")
         self.assertFalse(
             any("/promoted/" in u or "/adapters/global/" in u for u in uploaded)
         )
 
-        # Case 5: Store "3" reports consensus_verdict="REJECT"
+        # Case 5: Store "3" explicitly reports consensus_verdict="REJECT" while "1" & "2" confirmed PROMOTE
         s_crej = _make_strat_3_after_r1()
         uploaded.clear()
         with patch.object(
@@ -4874,7 +4944,37 @@ class FlowerHardeningTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(m_crej["promotion_committed"], 0)
-        self.assertEqual(s_crej._round_verdicts[1], "REJECT")
+        self.assertEqual(m_crej["verdict"], "PARTIAL_COMMIT")
+        self.assertEqual(m_crej["rejected_stores"], "3")
+        self.assertEqual(m_crej["unconfirmed_stores"], "")
+        self.assertEqual(s_crej._round_verdicts[1], "PARTIAL_COMMIT")
+        self.assertFalse(
+            any("/promoted/" in u or "/adapters/global/" in u for u in uploaded)
+        )
+
+        # Case 5b (kills M10): All expected stores {"1", "2", "3"} confirm PROMOTE,
+        # while non-expected store "4" explicitly reports REJECT -> committed_all MUST be False!
+        s_extra_rej = _make_strat_3_after_r1()
+        uploaded.clear()
+        with patch.object(
+            serverapp,
+            "upload_file_to_gcs",
+            side_effect=lambda lp, u: uploaded.append(u),
+        ):
+            _, m_extra_rej = s_extra_rej.aggregate_evaluate(
+                2,
+                [
+                    (cp1, _confirm("1")),
+                    (cp2, _confirm("2")),
+                    (cp3, _confirm("3")),
+                    (cp4, _confirm("4", verdict="REJECT")),
+                ],
+                [],
+            )
+        self.assertEqual(m_extra_rej["promotion_committed"], 0)
+        self.assertEqual(m_extra_rej["verdict"], "PARTIAL_COMMIT")
+        self.assertEqual(m_extra_rej["commit_status"], "unexpected_commit")
+        self.assertEqual(m_extra_rej["rejected_stores"], "4")
         self.assertFalse(
             any("/promoted/" in u or "/adapters/global/" in u for u in uploaded)
         )
@@ -4920,7 +5020,8 @@ class FlowerHardeningTest(unittest.TestCase):
                 state_file=sf,
                 prom_file=pf,
             )
-            prom_txt = open(pf, "r", encoding="utf-8").read()
+            with open(pf, "r", encoding="utf-8") as f_pt:
+                prom_txt = f_pt.read()
             self.assertIn(
                 'fed_lora_alias_publish_failures_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 2',
                 prom_txt,
@@ -4931,7 +5032,8 @@ class FlowerHardeningTest(unittest.TestCase):
                 state_file=sf,
                 prom_file=pf,
             )
-            reset_txt = open(pf, "r", encoding="utf-8").read()
+            with open(pf, "r", encoding="utf-8") as f_rt:
+                reset_txt = f_rt.read()
             self.assertIn(
                 'fed_lora_alias_publish_failures_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
                 reset_txt,
@@ -4990,36 +5092,121 @@ class FlowerHardeningTest(unittest.TestCase):
             )
             return paths
 
-        # --- Part 1 (B2): Commit-round REJECT revokes round-N metadata + canary + verdict (verdict LAST) ---
+        # --- Part 1 (B2 + B30): Truthful commit classification (verdict written LAST):
+        #     - >=1 unconfirmed dispatched edge -> COMMIT_INDETERMINATE (status=commit_indeterminate)
+        #     - 0 unconfirmed, >=1 confirmed subset -> PARTIAL_COMMIT (status=partial_commit)
+        #     - 0 confirmed AND 0 unconfirmed (all explicitly REJECT or pre-dispatch fail-closed) -> REJECT ---
         with tempfile.TemporaryDirectory() as tmpdir:
-            failure_scenarios = [
+            # 1a. Incomplete commit scenarios with strict non-overlapping store lists
+            incomplete_scenarios = [
                 (
-                    "edge_failure",
+                    "edge_bare_exception_after_s1_confirmed",
                     [(cp1, _confirm("1"))],
-                    [RuntimeError("store-2 trainer killed")],
-                ),
-                (
-                    "missing_confirmation",
-                    [(cp1, _confirm("1"))],
+                    [ValueError("store-2 reply lost / timeout")],
+                    "COMMIT_INDETERMINATE",
+                    "commit_indeterminate",
+                    ["1"],
                     [],
+                    ["2"],
                 ),
                 (
-                    "duplicate_confirmation",
+                    "all_edges_reply_lost_zero_confirmed",
+                    [],
+                    [
+                        ValueError("store-1 reply lost after hot-swap"),
+                        ValueError("store-2 reply lost after hot-swap"),
+                    ],
+                    "COMMIT_INDETERMINATE",
+                    "commit_indeterminate",
+                    [],
+                    [],
+                    ["1", "2"],
+                ),
+                (
+                    "duplicate_confirmation_with_unconfirmed_store2",
                     [(cp1, _confirm("1")), (cp2, _confirm("1"))],
                     [],
+                    "COMMIT_INDETERMINATE",
+                    "commit_indeterminate",
+                    ["1"],
+                    [],
+                    ["2"],
                 ),
                 (
-                    "extra_unexpected_store",
+                    "extra_unexpected_store_all_expected_replied",
                     [(cp1, _confirm("1")), (cp2, _confirm("2")), (cp3, _confirm("3"))],
                     [],
-                ),
-                (
-                    "client_verdict_mismatch",
-                    [(cp1, _confirm("1")), (cp2, _confirm("2", verdict="REJECT"))],
+                    "PARTIAL_COMMIT",
+                    "unexpected_commit",
+                    ["1", "2", "3"],
+                    [],
                     [],
                 ),
+                (
+                    "client_verdict_mismatch_explicit_reject",
+                    [(cp1, _confirm("1")), (cp2, _confirm("2", verdict="REJECT"))],
+                    [],
+                    "PARTIAL_COMMIT",
+                    "partial_commit",
+                    ["1"],
+                    ["2"],
+                    [],
+                ),
+                (
+                    "tuple_non_ok_failure_attribution",
+                    [(cp1, _confirm("1"))],
+                    [
+                        (
+                            cp2,
+                            EvaluateRes(
+                                status=Status(
+                                    code=Code.EVALUATE_NOT_IMPLEMENTED, message="err"
+                                ),
+                                loss=1.0,
+                                num_examples=0,
+                                metrics={},
+                            ),
+                        )
+                    ],
+                    "COMMIT_INDETERMINATE",
+                    "commit_indeterminate",
+                    ["1"],
+                    [],
+                    ["2"],
+                ),
+                (
+                    "tuple_non_ok_unexpected_proxy_attribution",
+                    [(cp1, _confirm("1")), (cp2, _confirm("2"))],
+                    [
+                        (
+                            cp3,
+                            EvaluateRes(
+                                status=Status(
+                                    code=Code.EVALUATE_NOT_IMPLEMENTED, message="err"
+                                ),
+                                loss=1.0,
+                                num_examples=0,
+                                metrics={},
+                            ),
+                        )
+                    ],
+                    "COMMIT_INDETERMINATE",
+                    "commit_indeterminate",
+                    ["1", "2"],
+                    [],
+                    ["cid-3"],
+                ),
             ]
-            for scenario_name, commit_results, commit_failures in failure_scenarios:
+            for (
+                scenario_name,
+                commit_results,
+                commit_failures,
+                exp_verdict,
+                exp_status,
+                exp_committed,
+                exp_rejected,
+                exp_unconfirmed,
+            ) in incomplete_scenarios:
                 blobs: dict[str, bytes] = {}
                 commit_upload_order: list[str] = []
                 recording_commit = [False]
@@ -5035,7 +5222,7 @@ class FlowerHardeningTest(unittest.TestCase):
                     min_fit_clients=2,
                     min_evaluate_clients=2,
                     min_available_clients=2,
-                    flwr_run_id=f"b2-{scenario_name}",
+                    flwr_run_id=f"b30-inc-{scenario_name}",
                     gcs_bucket_prefix=bucket,
                     global_adapter_gcs_prefix=global_prefix,
                     alias_publish_max_attempts=1,
@@ -5044,7 +5231,10 @@ class FlowerHardeningTest(unittest.TestCase):
                 strat._pending_round_artifacts[1] = _make_pending(
                     os.path.join(tmpdir, scenario_name), 1
                 )
-                with patch.object(serverapp, "upload_file_to_gcs", side_effect=_upload):
+                with (
+                    patch.object(serverapp, "upload_file_to_gcs", side_effect=_upload),
+                    self.assertLogs(serverapp.logger, level="ERROR") as err_logs,
+                ):
                     _, agg_r1 = strat.aggregate_evaluate(
                         1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
                     )
@@ -5056,10 +5246,23 @@ class FlowerHardeningTest(unittest.TestCase):
 
                 self.assertEqual(loss_c, 1.0, msg=scenario_name)
                 self.assertEqual(agg_c["promotion_committed"], 0, msg=scenario_name)
-                self.assertEqual(agg_c["verdict"], "REJECT", msg=scenario_name)
-                self.assertEqual(strat._round_verdicts[1], "REJECT", msg=scenario_name)
-                self.assertEqual(strat.last_global_verdict, "REJECT", msg=scenario_name)
-                # Strict verdict-last revocation order on round-1/ (zero promoted/ uploads)
+                self.assertEqual(agg_c["verdict"], exp_verdict, msg=scenario_name)
+                self.assertEqual(agg_c["commit_status"], exp_status, msg=scenario_name)
+                self.assertEqual(
+                    strat._round_verdicts[1], exp_verdict, msg=scenario_name
+                )
+                self.assertEqual(
+                    strat.last_global_verdict, exp_verdict, msg=scenario_name
+                )
+                self.assertEqual(strat._last_promoted_round, 0, msg=scenario_name)
+                # M22 check: never claim "0 edges committed" when unconfirmed stores exist
+                joined_logs = "\n".join(err_logs.output)
+                self.assertNotIn("0 edges committed", joined_logs, msg=scenario_name)
+                if scenario_name == "all_edges_reply_lost_zero_confirmed":
+                    self.assertIn("0 edges confirmed", joined_logs)
+                    self.assertIn("2 unconfirmed", joined_logs)
+
+                # Strict verdict-last update order on round-1/ (zero promoted/ uploads)
                 self.assertEqual(
                     commit_upload_order,
                     [
@@ -5067,7 +5270,7 @@ class FlowerHardeningTest(unittest.TestCase):
                         f"{bucket}/round-1/canary.json",
                         f"{bucket}/round-1/consensus_verdict.json",
                     ],
-                    msg=f"[{scenario_name}] Unexpected commit revoke order: {commit_upload_order}",
+                    msg=f"[{scenario_name}] Unexpected commit order: {commit_upload_order}",
                 )
                 r1_meta = json.loads(
                     blobs[f"{bucket}/round-1/metadata.json"].decode("utf-8")
@@ -5078,16 +5281,137 @@ class FlowerHardeningTest(unittest.TestCase):
                 r1_verd = json.loads(
                     blobs[f"{bucket}/round-1/consensus_verdict.json"].decode("utf-8")
                 )
-                self.assertEqual(r1_meta["status"], "commit_failed_rejected")
-                self.assertEqual(r1_meta["canary_verdict"], "REJECT")
-                self.assertEqual(r1_can["verdict"], "REJECT")
-                self.assertFalse(r1_can["all_passed"])
-                self.assertEqual(r1_verd["verdict"], "REJECT")
-                self.assertFalse(r1_verd["all_passed"])
+                self.assertEqual(r1_meta["status"], exp_status, msg=scenario_name)
+                self.assertEqual(
+                    r1_meta["canary_verdict"], exp_verdict, msg=scenario_name
+                )
+                self.assertEqual(
+                    r1_meta["committed_stores"], exp_committed, msg=scenario_name
+                )
+                self.assertEqual(
+                    r1_meta["rejected_stores"], exp_rejected, msg=scenario_name
+                )
+                self.assertEqual(
+                    r1_meta["unconfirmed_stores"], exp_unconfirmed, msg=scenario_name
+                )
+                self.assertNotIn("failed_stores", r1_meta, msg=scenario_name)
+                self.assertFalse(r1_meta["promoted_aliases_updated"], msg=scenario_name)
+                self.assertEqual(r1_can["verdict"], exp_verdict, msg=scenario_name)
+                self.assertEqual(r1_can["status"], exp_status, msg=scenario_name)
+                self.assertFalse(r1_can["all_passed"], msg=scenario_name)
+                self.assertEqual(r1_verd["verdict"], exp_verdict, msg=scenario_name)
+                self.assertEqual(r1_verd["status"], exp_status, msg=scenario_name)
+                self.assertEqual(
+                    r1_verd["committed_stores"], exp_committed, msg=scenario_name
+                )
+                self.assertEqual(
+                    r1_verd["rejected_stores"], exp_rejected, msg=scenario_name
+                )
+                self.assertEqual(
+                    r1_verd["unconfirmed_stores"], exp_unconfirmed, msg=scenario_name
+                )
+                self.assertNotIn("failed_stores", r1_verd, msg=scenario_name)
+                self.assertFalse(r1_verd["all_passed"], msg=scenario_name)
+
+            # 1b. Clean REJECT scenarios: 0 confirmed AND 0 unconfirmed (every dispatched edge explicitly
+            #     replied REJECT, OR pre-dispatch fail-closed where PROMOTE was never dispatched)
+            clean_reject_scenarios = [
+                (
+                    "all_edges_explicitly_rejected",
+                    True,
+                    [
+                        (cp1, _confirm("1", verdict="REJECT")),
+                        (cp2, _confirm("2", verdict="REJECT")),
+                    ],
+                    [],
+                ),
+                (
+                    "pre_dispatch_fail_closed_zero_promote_sent",
+                    False,
+                    [(cp1, _confirm("1", verdict="REJECT"))],
+                    [],
+                ),
+            ]
+            for (
+                scenario_name,
+                promote_dispatched,
+                commit_results,
+                commit_failures,
+            ) in clean_reject_scenarios:
+                blobs_z: dict[str, bytes] = {}
+                commit_order_z: list[str] = []
+                rec_z = [False]
+
+                def _upload_z(local_path: str, gcs_uri: str) -> None:
+                    with open(local_path, "rb") as f_in:
+                        blobs_z[gcs_uri] = f_in.read()
+                    if rec_z[0]:
+                        commit_order_z.append(gcs_uri)
+
+                strat_z = serverapp.FedLoRAStrategy(
+                    num_training_rounds=1,
+                    min_fit_clients=2,
+                    min_evaluate_clients=2,
+                    min_available_clients=2,
+                    flwr_run_id=f"b30-clean-rej-{scenario_name}",
+                    gcs_bucket_prefix=bucket,
+                    global_adapter_gcs_prefix=global_prefix,
+                    alias_publish_max_attempts=1,
+                    alias_publish_backoff_sec=0.0,
+                )
+                strat_z._pending_round_artifacts[1] = _make_pending(
+                    os.path.join(tmpdir, f"zero-{scenario_name}"), 1
+                )
+                with patch.object(
+                    serverapp, "upload_file_to_gcs", side_effect=_upload_z
+                ):
+                    _, agg_z1 = strat_z.aggregate_evaluate(
+                        1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                    )
+                    self.assertEqual(agg_z1["verdict"], "PROMOTE")
+                    strat_z._commit_promote_dispatched[1] = promote_dispatched
+                    rec_z[0] = True
+                    loss_z, agg_z = strat_z.aggregate_evaluate(
+                        2, commit_results, commit_failures
+                    )
+
+                self.assertEqual(loss_z, 1.0, msg=scenario_name)
+                self.assertEqual(agg_z["promotion_committed"], 0, msg=scenario_name)
+                self.assertEqual(agg_z["partial_commit"], 0, msg=scenario_name)
+                self.assertEqual(agg_z["commit_indeterminate"], 0, msg=scenario_name)
+                self.assertEqual(agg_z["verdict"], "REJECT", msg=scenario_name)
+                self.assertEqual(
+                    strat_z._round_verdicts[1], "REJECT", msg=scenario_name
+                )
+                self.assertEqual(
+                    strat_z.last_global_verdict, "REJECT", msg=scenario_name
+                )
+                self.assertEqual(strat_z._last_promoted_round, 0, msg=scenario_name)
+                self.assertEqual(
+                    commit_order_z,
+                    [
+                        f"{bucket}/round-1/metadata.json",
+                        f"{bucket}/round-1/canary.json",
+                        f"{bucket}/round-1/consensus_verdict.json",
+                    ],
+                )
+                r1_meta_z = json.loads(
+                    blobs_z[f"{bucket}/round-1/metadata.json"].decode("utf-8")
+                )
+                r1_verd_z = json.loads(
+                    blobs_z[f"{bucket}/round-1/consensus_verdict.json"].decode("utf-8")
+                )
+                self.assertEqual(r1_meta_z["status"], "commit_failed_rejected")
+                self.assertEqual(r1_meta_z["canary_verdict"], "REJECT")
+                self.assertEqual(r1_verd_z["verdict"], "REJECT")
+                self.assertEqual(r1_verd_z["committed_stores"], [])
+                self.assertEqual(r1_verd_z["unconfirmed_stores"], [])
+                self.assertFalse(r1_verd_z["all_passed"])
 
         # --- Part 2 (S-3): fleet-consensus promotions counter counts actual commits only ---
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 2a. 3 passing training rounds + failed commit -> 0 PROMOTE, exactly 1 REJECT
+            # 2a. 3 passing training rounds + indeterminate commit (1 confirmed, 1 lost) ->
+            #     0 PROMOTE, 0 REJECT, 0 PARTIAL_COMMIT, 1 COMMIT_INDETERMINATE, 1 indeterminate_commits_total
             sf_fail = os.path.join(tmpdir, "s3_fail.json")
             pf_fail = os.path.join(tmpdir, "s3_fail.prom")
             deltas_fail: list[dict] = []
@@ -5110,7 +5434,7 @@ class FlowerHardeningTest(unittest.TestCase):
                 min_fit_clients=2,
                 min_evaluate_clients=2,
                 min_available_clients=2,
-                flwr_run_id="s3-3r-fail",
+                flwr_run_id="s3-3r-indeterminate",
                 gcs_bucket_prefix=bucket,
                 global_adapter_gcs_prefix=global_prefix,
             )
@@ -5133,17 +5457,90 @@ class FlowerHardeningTest(unittest.TestCase):
                     "Canary-stage passes in commit mode must NOT increment fleet-consensus promotions counter",
                 )
                 strat_3f.aggregate_evaluate(
-                    4, [(cp1, _confirm("1"))], [RuntimeError("store-2 lost")]
+                    4, [(cp1, _confirm("1"))], [ValueError("store-2 lost")]
                 )
-            self.assertEqual(deltas_fail, [{"REJECT": 1}])
-            prom_fail = open(pf_fail, "r", encoding="utf-8").read()
+            self.assertEqual(deltas_fail, [{"COMMIT_INDETERMINATE": 1}])
+            with open(pf_fail, "r", encoding="utf-8") as f_pf:
+                prom_fail = f_pf.read()
             self.assertIn(
                 'fed_lora_canary_promotions_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator",verdict="PROMOTE"} 0',
                 prom_fail,
             )
             self.assertIn(
-                'fed_lora_canary_promotions_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator",verdict="REJECT"} 1',
+                'fed_lora_canary_promotions_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator",verdict="REJECT"} 0',
                 prom_fail,
+            )
+            self.assertIn(
+                'fed_lora_canary_promotions_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator",verdict="COMMIT_INDETERMINATE"} 1',
+                prom_fail,
+            )
+            self.assertIn(
+                'fed_lora_indeterminate_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 1',
+                prom_fail,
+            )
+            self.assertIn(
+                'fed_lora_partial_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                prom_fail,
+            )
+
+            # 2a-ii. 3 passing training rounds + zero-confirmation commit reject -> 0 PROMOTE, 1 REJECT, 0 PARTIAL_COMMIT
+            sf_rej = os.path.join(tmpdir, "s3_rej.json")
+            pf_rej = os.path.join(tmpdir, "s3_rej.prom")
+            deltas_rej: list[dict] = []
+
+            def _spy_rej(*args, **kwargs):
+                upd = kwargs.get("updates") or (args[0] if args else {})
+                if "canary_promotions_delta" in upd:
+                    deltas_rej.append(dict(upd["canary_promotions_delta"]))
+                return orig_update(
+                    updates=upd,
+                    store_id=kwargs.get("store_id", "global"),
+                    cluster_name=kwargs.get("cluster_name"),
+                    state_file=sf_rej,
+                    prom_file=pf_rej,
+                )
+
+            strat_3r = serverapp.FedLoRAStrategy(
+                num_training_rounds=3,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="s3-3r-reject",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            with (
+                patch.object(serverapp, "upload_file_to_gcs", return_value=None),
+                patch.object(
+                    serverapp._obs, "update_metrics_state", side_effect=_spy_rej
+                ),
+            ):
+                for rnum in (1, 2, 3):
+                    strat_3r._pending_round_artifacts[rnum] = _make_pending(
+                        os.path.join(tmpdir, f"s3r-r{rnum}"), rnum
+                    )
+                    strat_3r.aggregate_evaluate(
+                        rnum, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                    )
+                self.assertEqual(deltas_rej, [])
+                strat_3r.aggregate_evaluate(
+                    4,
+                    [
+                        (cp1, _confirm("1", verdict="REJECT")),
+                        (cp2, _confirm("2", verdict="REJECT")),
+                    ],
+                    [],
+                )
+            self.assertEqual(deltas_rej, [{"REJECT": 1}])
+            with open(pf_rej, "r", encoding="utf-8") as f_pr:
+                prom_rej = f_pr.read()
+            self.assertIn(
+                'fed_lora_canary_promotions_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator",verdict="REJECT"} 1',
+                prom_rej,
+            )
+            self.assertIn(
+                'fed_lora_partial_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                prom_rej,
             )
 
             # 2b. 3 passing training rounds + successful commit -> exactly 1 PROMOTE (not 3), 0 REJECT
@@ -5192,7 +5589,8 @@ class FlowerHardeningTest(unittest.TestCase):
                     4, [(cp1, _confirm("1")), (cp2, _confirm("2"))], []
                 )
             self.assertEqual(deltas_ok, [{"PROMOTE": 1}])
-            prom_ok = open(pf_ok, "r", encoding="utf-8").read()
+            with open(pf_ok, "r", encoding="utf-8") as f_po:
+                prom_ok = f_po.read()
             self.assertIn(
                 'fed_lora_canary_promotions_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator",verdict="PROMOTE"} 1',
                 prom_ok,
@@ -5230,6 +5628,2349 @@ class FlowerHardeningTest(unittest.TestCase):
                     1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
                 )
             self.assertEqual(deltas_dir, [{"PROMOTE": 1}])
+
+    def test_b29_targeted_commit_dispatch_client_guard_and_partial_commit_lifecycle(
+        self,
+    ):
+        """Verifies Batch 29/30 targeted promote_commit dispatch, client stores_passed guard (all 4 sources incl. N-1), SuperNode re-registration logging (N-2), round_timeout propagation (S-3), and truthful COMMIT_INDETERMINATE + PARTIAL_COMMIT lifecycles."""
+        import observability as obs  # pylint: disable=g-import-not-at-top
+        from flwr.common import EvaluateRes
+        from flwr.server.client_manager import SimpleClientManager
+        from flwr.server.client_proxy import ClientProxy
+
+        bucket = "gs://unit-test-bucket/checkpoints"
+        global_prefix = "gs://unit-test-bucket/adapters/global/v1.0-federated"
+
+        def _make_proxy(cid: str) -> MagicMock:
+            proxy = MagicMock(spec=ClientProxy)
+            proxy.cid = cid
+            return proxy
+
+        def _pass(sid: str) -> EvaluateRes:
+            return EvaluateRes(
+                status=Status(code=Code.OK, message="ok"),
+                loss=0.0,
+                num_examples=10,
+                metrics={"store_id": sid, "canary_pass": 1, "faithfulness_score": 4.7},
+            )
+
+        def _confirm(sid: str, verdict: str = "PROMOTE") -> EvaluateRes:
+            return EvaluateRes(
+                status=Status(code=Code.OK, message="ok"),
+                loss=0.0 if verdict == "PROMOTE" else 1.0,
+                num_examples=10,
+                metrics={"store_id": sid, "consensus_verdict": verdict, "status": "ok"},
+            )
+
+        def _make_pending(tmpdir: str, rnum: int, tag: str) -> dict:
+            rdir = os.path.join(tmpdir, f"pend-{tag}-r{rnum}")
+            os.makedirs(rdir, exist_ok=True)
+            paths = {}
+            for key, fname, content in (
+                ("npz_primary", "lora_b_aggregated.npz", f"npz-{tag}".encode()),
+                ("npz_alias", f"round-{rnum}-lora_b.npz", f"npza-{tag}".encode()),
+                (
+                    "safetensors_path",
+                    "adapter_model.safetensors",
+                    f"weights-{tag}".encode(),
+                ),
+                ("adapter_cfg_path", "adapter_config.json", b'{"r":16}'),
+            ):
+                p = os.path.join(rdir, fname)
+                with open(p, "wb") as f_out:
+                    f_out.write(content)
+                paths[key] = p
+            meta_path = os.path.join(rdir, "metadata.json")
+            meta = {"round": rnum, "status": "staged_candidate_awaiting_canary"}
+            with open(meta_path, "w", encoding="utf-8") as fm:
+                json.dump(meta, fm)
+            paths.update(
+                {"cand_ckpt_dir": rdir, "metadata_path": meta_path, "metadata": meta}
+            )
+            return paths
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # --- 1. Extra Store 3 joining before promote_commit is excluded from PROMOTE dispatch ---
+            # Also kills M5 (stale/poisoned _round_passed_cids entry for non-passed store "3")
+            # and M6 (two online proxies mapped to the same passed store "1" -> only ONE dispatched).
+            cm = SimpleClientManager()
+            cp1, cp2, cp3 = (
+                _make_proxy("node-1"),
+                _make_proxy("node-2"),
+                _make_proxy("node-3"),
+            )
+            cp1_dup = _make_proxy("node-1-dup")
+            cm.register(cp1)
+            cm.register(cp2)
+
+            blobs: dict[str, bytes] = {}
+
+            def _up(local_path: str, gcs_uri: str) -> None:
+                with open(local_path, "rb") as f_in:
+                    blobs[gcs_uri] = f_in.read()
+
+            strat = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b29-extra-store3",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+                alias_publish_max_attempts=1,
+                alias_publish_backoff_sec=0.0,
+            )
+            strat.current_global = [np.full((4, 4), 2.5, dtype=np.float32)]
+            strat._pending_round_artifacts[1] = _make_pending(tmpdir, 1, "extra3")
+            with patch.object(serverapp, "upload_file_to_gcs", side_effect=_up):
+                _, agg_r1 = strat.aggregate_evaluate(
+                    1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                )
+                self.assertEqual(agg_r1["verdict"], "PROMOTE")
+
+                # Store 3 joins right before promote_commit, plus poisoned non-passed mapping
+                # (M5 killer) and duplicate online proxy for Store 1 (M6 killer).
+                cm.register(cp3)
+                cm.register(cp1_dup)
+                strat._round_passed_cids[1]["node-3"] = "3"
+                strat._round_passed_cids[1]["node-1-dup"] = "1"
+                commit_ins = strat.configure_evaluate(
+                    2,
+                    ndarrays_to_parameters([np.full((4, 4), 9.0, dtype=np.float32)]),
+                    cm,
+                )
+                dispatched_cids = [p.cid for p, _ in commit_ins]
+                self.assertEqual(len(dispatched_cids), 2)
+                self.assertIn("node-2", dispatched_cids)
+                self.assertNotIn("node-3", dispatched_cids)
+                # Exactly one proxy for Store 1 was dispatched (never both node-1 and node-1-dup)
+                store1_dispatched = [
+                    c for c in dispatched_cids if c in ("node-1", "node-1-dup")
+                ]
+                self.assertEqual(len(store1_dispatched), 1)
+                for _, ins in commit_ins:
+                    self.assertEqual(ins.config["global_consensus_verdict"], "PROMOTE")
+                    self.assertEqual(ins.config["stores_passed"], "1,2")
+                    np.testing.assert_allclose(
+                        parameters_to_ndarrays(ins.parameters)[0],
+                        np.full((4, 4), 2.5, dtype=np.float32),
+                    )
+                loss_c, agg_c = strat.aggregate_evaluate(
+                    2, [(cp1, _confirm("1")), (cp2, _confirm("2"))], []
+                )
+            self.assertEqual(loss_c, 0.0)
+            self.assertEqual(agg_c["promotion_committed"], 1)
+            self.assertEqual(agg_c["verdict"], "PROMOTE")
+            self.assertIn(f"{bucket}/promoted/consensus_verdict.json", blobs)
+
+            # --- 2. Pre-dispatch missing passed store & SuperNode re-registration (N-2) ---
+            # Store 2 restarts and re-registers under a new node_id between canary and commit:
+            # server MUST fail closed to REJECT before dispatch and log stale_passed_cids +
+            # unmapped_online_cids + re-run remedy.
+            cm_rereg = SimpleClientManager()
+            cp2_restarted = _make_proxy("node-2-restarted")
+            cm_rereg.register(cp1)
+            cm_rereg.register(cp2_restarted)
+            strat_drop = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b29-predispatch-rereg",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            strat_drop.current_global = [np.full((4, 4), 3.0, dtype=np.float32)]
+            strat_drop._pending_round_artifacts[1] = _make_pending(tmpdir, 1, "drop")
+            with (
+                patch.object(serverapp, "upload_file_to_gcs", return_value=None),
+                self.assertLogs(serverapp.logger, level="ERROR") as rereg_logs,
+            ):
+                strat_drop.aggregate_evaluate(
+                    1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                )
+                drop_ins = strat_drop.configure_evaluate(
+                    2,
+                    ndarrays_to_parameters([np.full((4, 4), 8.0, dtype=np.float32)]),
+                    cm_rereg,
+                )
+            self.assertEqual(len(drop_ins), 2)
+            for _, ins in drop_ins:
+                self.assertEqual(ins.config["global_consensus_verdict"], "REJECT")
+            self.assertFalse(strat_drop._commit_promote_dispatched[1])
+            joined_rereg = "\n".join(rereg_logs.output)
+            self.assertIn("missing_stores=['2']", joined_rereg)
+            self.assertIn("stale_passed_cids={'2': 'node-2'}", joined_rereg)
+            self.assertIn("unmapped_online_cids=['node-2-restarted']", joined_rereg)
+            self.assertIn("re-run the federation", joined_rereg)
+
+            # --- 3. Client-side stores_passed guard across ALL 4 verdict sources (M1-M4 + N-1) ---
+            s3_root = os.path.join(tmpdir, "store3-client")
+            s3_local = os.path.join(s3_root, "store3-local-adapter")
+            s3_global = os.path.join(s3_root, "store-fed-lora-round-1")
+            s3_promoted = os.path.join(s3_root, "store-fed-lora-promoted")
+            s3_candidate = os.path.join(s3_root, "store-fed-lora-candidate")
+            for dpath in (s3_local, s3_global, s3_promoted, s3_candidate):
+                os.makedirs(dpath, exist_ok=True)
+            with open(
+                os.path.join(s3_promoted, "adapter_model.safetensors"), "wb"
+            ) as f_p:
+                f_p.write(b"prior-committed-store3-weights")
+            with open(
+                os.path.join(s3_candidate, "adapter_model.safetensors"), "wb"
+            ) as f_c:
+                f_c.write(b"unapproved-candidate-weights")
+
+            client_s3 = clientapp.FedLoRAClient(
+                model=None,
+                tokenizer=None,
+                train_dataset=[1, 2],
+                output_dir=s3_local,
+                global_output_dir=s3_global,
+                vllm_url="",
+                store_id="3",
+                mode="federated",
+                flwr_run_id="b29-client-guard",
+            )
+            with patch.object(
+                client_s3, "_promote_candidate_locally"
+            ) as mock_promote_local:
+                loss_s3, _, metrics_s3 = client_s3.evaluate(
+                    [np.ones((4, 4), dtype=np.float32)],
+                    {
+                        "server_round": 2,
+                        "consensus_target_round": 1,
+                        "evaluation_phase": "promote_commit",
+                        "promote_only": True,
+                        "global_consensus_verdict": "PROMOTE",
+                        "stores_passed": "1,2",
+                        "stores_rejected": "",
+                    },
+                )
+            self.assertEqual(loss_s3, 1.0)
+            self.assertEqual(metrics_s3["consensus_verdict"], "REJECT")
+            self.assertEqual(metrics_s3["consensus_source"], "store_not_in_passed_set")
+            self.assertIn("rejected_store_not_in_passed_set", metrics_s3["status"])
+            mock_promote_local.assert_not_called()
+            self.assertFalse(
+                os.path.exists(s3_candidate),
+                "Unapproved candidate must be cleaned when store_id not in stores_passed",
+            )
+            with open(
+                os.path.join(s3_promoted, "adapter_model.safetensors"), "rb"
+            ) as f_s3pr:
+                self.assertEqual(f_s3pr.read(), b"prior-committed-store3-weights")
+
+            # Explicit config: empty stores_passed fails closed, AND non-empty stores_rejected
+            # alongside PROMOTE fails closed even for a store in stores_passed (kills M2!)
+            res_empty = clientapp.await_or_verify_global_consensus(
+                server_round=1,
+                local_canary_pass=1,
+                config={
+                    "global_consensus_verdict": "PROMOTE",
+                    "stores_passed": "",
+                },
+                store_id="1",
+            )
+            self.assertEqual(res_empty["verdict"], "REJECT")
+            self.assertEqual(res_empty["source"], "store_not_in_passed_set")
+
+            res_nonempty_rej = clientapp.await_or_verify_global_consensus(
+                server_round=1,
+                local_canary_pass=1,
+                config={
+                    "global_consensus_verdict": "PROMOTE",
+                    "stores_passed": "1,2",
+                    "stores_rejected": "2",
+                },
+                store_id="1",
+            )
+            self.assertEqual(res_nonempty_rej["verdict"], "REJECT")
+            self.assertEqual(res_nonempty_rej["source"], "store_not_in_passed_set")
+
+            # consensus_verdict_path enforces store membership (kills M3!)
+            vfile = os.path.join(tmpdir, "v_s12.json")
+            with open(vfile, "w", encoding="utf-8") as vf:
+                json.dump(
+                    {
+                        "flwr_run_id": "run-v",
+                        "round": 1,
+                        "verdict": "PROMOTE",
+                        "stores_passed": ["1", "2"],
+                        "stores_rejected": [],
+                    },
+                    vf,
+                )
+            res_path_s3 = clientapp.await_or_verify_global_consensus(
+                server_round=1,
+                local_canary_pass=1,
+                config={"consensus_verdict_path": vfile},
+                store_id="3",
+                flwr_run_id="run-v",
+            )
+            self.assertEqual(res_path_s3["verdict"], "REJECT")
+            self.assertEqual(res_path_s3["source"], "store_not_in_passed_set")
+
+            # gcs_server_consensus enforces store membership (kills M4!)
+            with patch.object(
+                clientapp,
+                "_try_download_json_from_gcs",
+                return_value={
+                    "flwr_run_id": "run-g",
+                    "round": 1,
+                    "verdict": "PROMOTE",
+                    "stores_passed": ["1", "2"],
+                    "stores_rejected": [],
+                },
+            ):
+                res_gcs_s3 = clientapp.await_or_verify_global_consensus(
+                    server_round=1,
+                    local_canary_pass=1,
+                    config={
+                        "gcs_bucket_prefix": bucket,
+                        "consensus_poll_timeout_sec": 0.1,
+                    },
+                    store_id="3",
+                    vllm_url="http://vllm-gemma4:8000",
+                    flwr_run_id="run-g",
+                )
+            self.assertEqual(res_gcs_s3["verdict"], "REJECT")
+            self.assertEqual(res_gcs_s3["source"], "store_not_in_passed_set")
+
+            # N-1: require-global-consensus=False (consensus_disabled) enforces
+            # stores_passed/stores_rejected guard whenever those lists are supplied,
+            # while preserving legacy unguarded opt-out when neither list is supplied.
+            res_dis_s3 = clientapp.await_or_verify_global_consensus(
+                server_round=1,
+                local_canary_pass=1,
+                config={
+                    "require-global-consensus": False,
+                    "stores_passed": "1,2",
+                    "stores_rejected": "",
+                },
+                store_id="3",
+            )
+            self.assertEqual(res_dis_s3["verdict"], "REJECT")
+            self.assertEqual(res_dis_s3["source"], "store_not_in_passed_set")
+
+            res_dis_rej = clientapp.await_or_verify_global_consensus(
+                server_round=1,
+                local_canary_pass=1,
+                config={
+                    "require-global-consensus": False,
+                    "stores_passed": "1,2",
+                    "stores_rejected": "2",
+                },
+                store_id="1",
+            )
+            self.assertEqual(res_dis_rej["verdict"], "REJECT")
+            self.assertEqual(res_dis_rej["source"], "store_not_in_passed_set")
+
+            res_dis_legacy = clientapp.await_or_verify_global_consensus(
+                server_round=1,
+                local_canary_pass=1,
+                config={"require-global-consensus": False},
+                store_id="1",
+            )
+            self.assertEqual(res_dis_legacy["verdict"], "PROMOTE")
+            self.assertEqual(res_dis_legacy["source"], "consensus_disabled")
+
+            # --- 4a. COMMIT_INDETERMINATE lifecycle (Store 2 reply lost after Store 1 confirmed) ---
+            # Kills M12, M13, M14, M16, M21, M26.
+            blobs_ci: dict[str, bytes] = {
+                f"{bucket}/promoted/adapter_model.safetensors": b"prior-run0-weights",
+                f"{bucket}/promoted/consensus_verdict.json": json.dumps(
+                    {"flwr_run_id": "run0", "round": 1, "verdict": "PROMOTE"}
+                ).encode("utf-8"),
+                f"{global_prefix}/adapter_model.safetensors": b"prior-run0-weights",
+                f"{global_prefix}/consensus_verdict.json": json.dumps(
+                    {"flwr_run_id": "run0", "round": 1, "verdict": "PROMOTE"}
+                ).encode("utf-8"),
+            }
+            ci_logs: list[dict] = []
+            sf_ci = os.path.join(tmpdir, "ci.json")
+            pf_ci = os.path.join(tmpdir, "ci.prom")
+            orig_obs_update = obs.update_metrics_state
+
+            def _up_ci(local_path: str, gcs_uri: str) -> None:
+                with open(local_path, "rb") as f_in:
+                    blobs_ci[gcs_uri] = f_in.read()
+
+            def _spy_ci_obs(*args, **kwargs):
+                upd = kwargs.get("updates") or (args[0] if args else {})
+                return orig_obs_update(
+                    updates=upd,
+                    store_id=kwargs.get("store_id", "global"),
+                    cluster_name=kwargs.get("cluster_name"),
+                    state_file=sf_ci,
+                    prom_file=pf_ci,
+                )
+
+            strat_ci = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b30-indeterminate-lifecycle",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            prev_weights = [np.full((4, 4), 0.5, dtype=np.float32)]
+            r1_weights = [np.full((4, 4), 4.0, dtype=np.float32)]
+            strat_ci._last_promoted_global = [a.copy() for a in prev_weights]
+            strat_ci.current_global = [a.copy() for a in r1_weights]
+            strat_ci._pending_round_artifacts[1] = _make_pending(tmpdir, 1, "ci")
+            with (
+                patch.object(serverapp, "upload_file_to_gcs", side_effect=_up_ci),
+                patch.object(
+                    serverapp._obs, "update_metrics_state", side_effect=_spy_ci_obs
+                ),
+                patch.object(
+                    serverapp._obs,
+                    "emit_cloud_log",
+                    side_effect=lambda **kw: ci_logs.append(kw) or "",
+                ),
+            ):
+                strat_ci.aggregate_evaluate(
+                    1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                )
+                self.assertEqual(strat_ci._last_promoted_round, 1)
+                loss_ci, agg_ci = strat_ci.aggregate_evaluate(
+                    2,
+                    [(cp1, _confirm("1"))],
+                    [ValueError("store-2 reply lost after hot-swap")],
+                )
+            self.assertEqual(loss_ci, 1.0)
+            self.assertEqual(agg_ci["verdict"], "COMMIT_INDETERMINATE")
+            self.assertEqual(agg_ci["commit_status"], "commit_indeterminate")
+            self.assertEqual(agg_ci["commit_indeterminate"], 1)
+            self.assertEqual(agg_ci["partial_commit"], 0)
+            self.assertEqual(agg_ci["committed_stores"], "1")
+            self.assertEqual(agg_ci["unconfirmed_stores"], "2")
+            self.assertEqual(agg_ci["rejected_stores"], "")
+            self.assertEqual(strat_ci._last_promoted_round, 0)  # kills M14!
+            self.assertEqual(
+                blobs_ci[f"{bucket}/promoted/adapter_model.safetensors"],
+                b"prior-run0-weights",
+            )
+            self.assertEqual(
+                json.loads(blobs_ci[f"{bucket}/promoted/consensus_verdict.json"])[
+                    "flwr_run_id"
+                ],
+                "run0",
+            )
+            self.assertEqual(
+                blobs_ci[f"{global_prefix}/adapter_model.safetensors"],
+                b"prior-run0-weights",
+            )
+            self.assertTrue(
+                any(
+                    lg.get("event_type") == "PROMOTE_COMMIT_INDETERMINATE"
+                    and lg.get("severity") == "ERROR"
+                    and lg.get("metrics", {}).get("committed_stores") == ["1"]
+                    and lg.get("metrics", {}).get("unconfirmed_stores") == ["2"]
+                    and lg.get("metrics", {}).get("rejected_stores") == []
+                    for lg in ci_logs
+                ),
+                f"Expected PROMOTE_COMMIT_INDETERMINATE ERROR log in {ci_logs}",
+            )
+            with open(pf_ci, "r", encoding="utf-8") as f_ci:
+                prom_ci = f_ci.read()
+            self.assertIn('verdict="COMMIT_INDETERMINATE"} 1', prom_ci)
+            self.assertIn('verdict="PARTIAL_COMMIT"} 0', prom_ci)
+            self.assertIn('verdict="REJECT"} 0', prom_ci)
+            self.assertIn(
+                'fed_lora_indeterminate_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 1',
+                prom_ci,
+            )
+            self.assertIn(
+                'fed_lora_partial_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                prom_ci,
+            )
+            obs.reset_stage1_metrics(
+                store_id="global",
+                cluster_name="central-aggregator",
+                state_file=sf_ci,
+                prom_file=pf_ci,
+            )
+            with open(pf_ci, "r", encoding="utf-8") as f_ci2:
+                self.assertIn(
+                    'fed_lora_indeterminate_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                    f_ci2.read(),
+                )
+
+            # Next-round fail-closed behavior after COMMIT_INDETERMINATE
+            strat_ci.num_training_rounds = 2
+            strat_ci.current_global = [np.full((4, 4), 4.0, dtype=np.float32)]
+            cm_next = SimpleClientManager()
+            cm_next.register(cp1)
+            cm_next.register(cp2)
+            fit_ci_next = strat_ci.configure_fit(
+                2,
+                ndarrays_to_parameters([np.full((4, 4), 4.0, dtype=np.float32)]),
+                cm_next,
+            )
+            self.assertEqual(
+                fit_ci_next[0][1].config["prev_round_global_verdict"], "REJECT"
+            )
+            strat_ci._pending_round_artifacts[2] = _make_pending(tmpdir, 2, "ci2")
+            eval_ci_next = strat_ci.configure_evaluate(
+                2,
+                ndarrays_to_parameters([np.full((4, 4), 4.0, dtype=np.float32)]),
+                cm_next,
+            )
+            self.assertEqual(
+                eval_ci_next[0][1].config["prev_round_global_verdict"], "REJECT"
+            )
+
+            # --- 4b. PARTIAL_COMMIT lifecycle (Store 1 confirms PROMOTE, Store 2 explicitly replies REJECT) ---
+            # Kills M9, M12, M13, M14, M16, M17!
+            blobs_pc: dict[str, bytes] = {
+                f"{bucket}/promoted/adapter_model.safetensors": b"prior-run0-weights",
+                f"{bucket}/promoted/consensus_verdict.json": json.dumps(
+                    {"flwr_run_id": "run0", "round": 1, "verdict": "PROMOTE"}
+                ).encode("utf-8"),
+                f"{global_prefix}/adapter_model.safetensors": b"prior-run0-weights",
+                f"{global_prefix}/consensus_verdict.json": json.dumps(
+                    {"flwr_run_id": "run0", "round": 1, "verdict": "PROMOTE"}
+                ).encode("utf-8"),
+            }
+            pc_logs: list[dict] = []
+            sf_pc = os.path.join(tmpdir, "pc.json")
+            pf_pc = os.path.join(tmpdir, "pc.prom")
+
+            def _up_pc(local_path: str, gcs_uri: str) -> None:
+                with open(local_path, "rb") as f_in:
+                    blobs_pc[gcs_uri] = f_in.read()
+
+            def _spy_pc_obs(*args, **kwargs):
+                upd = kwargs.get("updates") or (args[0] if args else {})
+                return orig_obs_update(
+                    updates=upd,
+                    store_id=kwargs.get("store_id", "global"),
+                    cluster_name=kwargs.get("cluster_name"),
+                    state_file=sf_pc,
+                    prom_file=pf_pc,
+                )
+
+            strat_pc = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b30-partial-lifecycle",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            strat_pc._last_promoted_global = [a.copy() for a in prev_weights]
+            strat_pc.current_global = [a.copy() for a in r1_weights]
+            strat_pc._pending_round_artifacts[1] = _make_pending(tmpdir, 1, "pc")
+            with (
+                patch.object(serverapp, "upload_file_to_gcs", side_effect=_up_pc),
+                patch.object(
+                    serverapp._obs, "update_metrics_state", side_effect=_spy_pc_obs
+                ),
+                patch.object(
+                    serverapp._obs,
+                    "emit_cloud_log",
+                    side_effect=lambda **kw: pc_logs.append(kw) or "",
+                ),
+            ):
+                strat_pc.aggregate_evaluate(
+                    1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                )
+                loss_pc, agg_pc = strat_pc.aggregate_evaluate(
+                    2,
+                    [(cp1, _confirm("1")), (cp2, _confirm("2", verdict="REJECT"))],
+                    [],
+                )
+            self.assertEqual(loss_pc, 1.0)
+            self.assertEqual(agg_pc["verdict"], "PARTIAL_COMMIT")
+            self.assertEqual(agg_pc["commit_status"], "partial_commit")
+            self.assertEqual(agg_pc["partial_commit"], 1)
+            self.assertEqual(agg_pc["commit_indeterminate"], 0)
+            self.assertEqual(agg_pc["committed_stores"], "1")
+            self.assertEqual(agg_pc["rejected_stores"], "2")
+            self.assertEqual(agg_pc["unconfirmed_stores"], "")
+            self.assertEqual(strat_pc._last_promoted_round, 0)  # kills M14!
+            self.assertEqual(
+                blobs_pc[f"{bucket}/promoted/adapter_model.safetensors"],
+                b"prior-run0-weights",
+            )
+            self.assertTrue(
+                any(
+                    lg.get("event_type") == "PROMOTE_PARTIAL_COMMIT"
+                    and lg.get("severity") == "ERROR"
+                    and lg.get("metrics", {}).get("committed_stores") == ["1"]
+                    and lg.get("metrics", {}).get("rejected_stores") == ["2"]
+                    and lg.get("metrics", {}).get("unconfirmed_stores") == []
+                    for lg in pc_logs
+                ),
+                f"Expected PROMOTE_PARTIAL_COMMIT ERROR log in {pc_logs}",
+            )
+            with open(pf_pc, "r", encoding="utf-8") as f_pc:
+                prom_pc = f_pc.read()
+            self.assertIn('verdict="PARTIAL_COMMIT"} 1', prom_pc)
+            self.assertIn('verdict="COMMIT_INDETERMINATE"} 0', prom_pc)
+            self.assertIn('verdict="REJECT"} 0', prom_pc)
+            self.assertIn(
+                'fed_lora_partial_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 1',
+                prom_pc,
+            )  # kills M17!
+            self.assertIn(
+                'fed_lora_indeterminate_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                prom_pc,
+            )
+            obs.reset_stage1_metrics(
+                store_id="global",
+                cluster_name="central-aggregator",
+                state_file=sf_pc,
+                prom_file=pf_pc,
+            )
+            with open(pf_pc, "r", encoding="utf-8") as f_pc2:
+                self.assertIn(
+                    'fed_lora_partial_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                    f_pc2.read(),
+                )
+
+            # Next-round fail-closed behavior after PARTIAL_COMMIT (kills M12, M13!)
+            strat_pc.num_training_rounds = 2
+            strat_pc.current_global = [np.full((4, 4), 4.0, dtype=np.float32)]
+            fit_next = strat_pc.configure_fit(
+                2,
+                ndarrays_to_parameters([np.full((4, 4), 4.0, dtype=np.float32)]),
+                cm_next,
+            )
+            self.assertEqual(
+                fit_next[0][1].config["prev_round_global_verdict"], "REJECT"
+            )
+            np.testing.assert_allclose(
+                parameters_to_ndarrays(fit_next[0][1].parameters)[0],
+                np.full((4, 4), 0.5, dtype=np.float32),
+            )
+            np.testing.assert_allclose(
+                strat_pc.current_global[0], np.full((4, 4), 0.5, dtype=np.float32)
+            )
+            strat_pc._pending_round_artifacts[2] = _make_pending(tmpdir, 2, "pc2")
+            eval_next = strat_pc.configure_evaluate(
+                2,
+                ndarrays_to_parameters([np.full((4, 4), 4.0, dtype=np.float32)]),
+                cm_next,
+            )
+            self.assertEqual(
+                eval_next[0][1].config["prev_round_global_verdict"], "REJECT"
+            )
+
+            # --- 5. S-3: server_fn propagates round-timeout-sec to ServerConfig (kills M23!) ---
+            with patch.object(
+                serverapp,
+                "make_zero_lora_b_arrays",
+                return_value=[np.zeros((4, 4), dtype=np.float32)],
+            ):
+                ctx_def = MagicMock()
+                ctx_def.run_id = 101
+                ctx_def.run_config = {"mode": "federated", "num-server-rounds": 2}
+                comp_def = serverapp.server_fn(ctx_def)
+                self.assertEqual(comp_def.config.num_rounds, 3)
+                self.assertEqual(comp_def.config.round_timeout, 600.0)
+
+                ctx_custom = MagicMock()
+                ctx_custom.run_id = 102
+                ctx_custom.run_config = {
+                    "mode": "federated",
+                    "num-server-rounds": 1,
+                    "round-timeout-sec": 180.0,
+                }
+                comp_custom = serverapp.server_fn(ctx_custom)
+                self.assertEqual(comp_custom.config.num_rounds, 2)
+                self.assertEqual(comp_custom.config.round_timeout, 180.0)
+
+                ctx_none = MagicMock()
+                ctx_none.run_id = 103
+                ctx_none.run_config = {
+                    "mode": "local-sft",
+                    "round-timeout-sec": "none",
+                }
+                comp_none = serverapp.server_fn(ctx_none)
+                self.assertEqual(comp_none.config.num_rounds, 1)
+                self.assertIsNone(comp_none.config.round_timeout)
+
+                ctx_sft_def = MagicMock()
+                ctx_sft_def.run_id = 104
+                ctx_sft_def.run_config = {"mode": "local-sft"}
+                comp_sft_def = serverapp.server_fn(ctx_sft_def)
+                self.assertEqual(comp_sft_def.config.round_timeout, 600.0)
+
+    def test_b29_randomized_state_machine_invariants(self):
+        """Deterministic 300-case randomized state-machine & fault-injection suite verifying invariants I1-I4 across rounds, stores, joins, drops, SuperNode re-registration, canary failures/duplicates, reply-loss-after-hot-swap, and GCS faults."""
+        import logging
+        import random
+        import shutil
+
+        from flwr.common import EvaluateRes, FitRes
+        from flwr.server.client_manager import SimpleClientManager
+        from flwr.server.client_proxy import ClientProxy
+
+        bucket = "gs://unit-test-bucket/checkpoints"
+        global_prefix = "gs://unit-test-bucket/adapters/global/v1.0-federated"
+        num_cases = 300
+
+        def _make_proxy(cid: str) -> MagicMock:
+            p = MagicMock(spec=ClientProxy)
+            p.cid = cid
+            return p
+
+        shared_init_params = ndarrays_to_parameters(
+            [np.zeros((4, 4), dtype=np.float32)]
+        )
+        outcome_counts = {
+            "PROMOTE_published": 0,
+            "PROMOTE_alias_failed": 0,
+            "COMMIT_INDETERMINATE": 0,
+            "PARTIAL_COMMIT": 0,
+            "UNEXPECTED_COMMIT": 0,
+            "REJECT": 0,
+            "extra_store_joined": 0,
+            "reregister_before_commit": 0,
+            "canary_failure_or_dup": 0,
+            "fit_timeout_one_store": 0,
+            "fit_timeout_all_stores": 0,
+            "reply_lost_after_hot_swap": 0,
+            "gcs_fault_active": 0,
+        }
+
+        import contextlib
+
+        @contextlib.contextmanager
+        def _quiet_logs():
+            prev_level = logging.root.manager.disable
+            logging.disable(logging.CRITICAL)
+            try:
+                yield
+            finally:
+                logging.disable(prev_level)
+
+        with (
+            _quiet_logs(),
+            tempfile.TemporaryDirectory() as root_tmp,
+            patch.object(clientapp.gc, "collect", return_value=0),
+            patch.object(clientapp.torch.cuda, "empty_cache", return_value=None),
+            patch.object(
+                serverapp,
+                "make_zero_lora_b_arrays",
+                return_value=[np.zeros((4, 4), dtype=np.float32)],
+            ),
+        ):
+            for seed in range(num_cases):
+                rng = random.Random(30000 + seed)
+                case_dir = os.path.join(root_tmp, f"case-{seed}")
+                os.makedirs(case_dir, exist_ok=True)
+                run_id = f"sm-run-{seed}"
+
+                num_training_rounds = rng.choice([1, 2, 3])
+                num_initial_stores = rng.choice([2, 3])
+                initial_sids = [str(i + 1) for i in range(num_initial_stores)]
+                extra_sid = str(num_initial_stores + 1)
+
+                extra_joins = rng.random() < 0.35
+                drop_before_commit = rng.choice(
+                    [
+                        "none",
+                        "none",
+                        "none",
+                        "none",
+                        "none",
+                        "one",
+                        "reregister",
+                        "all",
+                    ]
+                )
+                commit_fault = rng.choice(
+                    [
+                        "none",
+                        "none",
+                        "none",
+                        "none",
+                        "none",
+                        "fail_after_hot_swap",
+                        "all_fail_after_hot_swap",
+                        "round_timeout_commit",
+                        "fail_before_second",
+                        "client_rejects_second",
+                        "all_clients_reject",
+                        "duplicate_first",
+                        "rogue_extra_promote_eval",
+                    ]
+                )
+                gcs_fault = rng.choice(
+                    [
+                        "none",
+                        "none",
+                        "none",
+                        "transient_canary",
+                        "permanent_canary",
+                        "transient_commit",
+                        "permanent_commit",
+                        "permanent_commit",
+                    ]
+                )
+                fail_step_k = rng.randint(1, 13)
+
+                # Pre-populated GCS bucket with prior run0 promoted adapter
+                prior_bytes = b"prior-run0-weights"
+                prior_verdict_bytes = json.dumps(
+                    {
+                        "flwr_run_id": "run0",
+                        "round": 1,
+                        "verdict": "PROMOTE",
+                        "all_passed": True,
+                        "stores_passed": initial_sids,
+                        "stores_rejected": [],
+                    }
+                ).encode("utf-8")
+                prior_meta_bytes = json.dumps(
+                    {
+                        "flwr_run_id": "run0",
+                        "round": 1,
+                        "status": "promoted",
+                        "canary_verdict": "PROMOTE",
+                    }
+                ).encode("utf-8")
+                blobs: dict[str, bytes] = {
+                    f"{bucket}/promoted/adapter_model.safetensors": prior_bytes,
+                    f"{bucket}/promoted/metadata.json": prior_meta_bytes,
+                    f"{bucket}/promoted/consensus_verdict.json": prior_verdict_bytes,
+                    f"{global_prefix}/adapter_model.safetensors": prior_bytes,
+                    f"{global_prefix}/metadata.json": prior_meta_bytes,
+                    f"{global_prefix}/consensus_verdict.json": prior_verdict_bytes,
+                }
+                for _pre_r in range(1, num_training_rounds + 1):
+                    blobs[f"{bucket}/round-{_pre_r}/metadata.json"] = prior_meta_bytes
+                commit_upload_seq: list[tuple[str, bytes]] = []
+                last_uploaded_verdict_by_uri: dict[str, dict] = {
+                    f"{bucket}/promoted/consensus_verdict.json": json.loads(
+                        prior_verdict_bytes.decode("utf-8")
+                    ),
+                    f"{global_prefix}/consensus_verdict.json": json.loads(
+                        prior_verdict_bytes.decode("utf-8")
+                    ),
+                }
+                touched_alias_in_commit: set[str] = set()
+                in_commit_phase = [False]
+                gcs_call_counter = [0]
+                gcs_failed_during_commit = [False]
+                current_canary_round = [0]
+                canary_gcs_failed_rounds: set[int] = set()
+
+                def _mock_gcs_upload(local_path: str, gcs_uri: str) -> None:
+                    gcs_call_counter[0] += 1
+                    phase_is_commit = in_commit_phase[0]
+                    if (
+                        not phase_is_commit
+                        and gcs_fault == "transient_canary"
+                        and gcs_call_counter[0] == fail_step_k
+                    ):
+                        canary_gcs_failed_rounds.add(current_canary_round[0])
+                        raise RuntimeError(
+                            f"transient canary gcs fault k={fail_step_k}"
+                        )
+                    if (
+                        not phase_is_commit
+                        and gcs_fault == "permanent_canary"
+                        and gcs_call_counter[0] >= fail_step_k
+                    ):
+                        canary_gcs_failed_rounds.add(current_canary_round[0])
+                        raise RuntimeError(
+                            f"permanent canary gcs fault k={fail_step_k}"
+                        )
+                    if (
+                        phase_is_commit
+                        and gcs_fault == "transient_commit"
+                        and gcs_call_counter[0] == fail_step_k
+                    ):
+                        gcs_failed_during_commit[0] = True
+                        raise RuntimeError(
+                            f"transient commit gcs fault k={fail_step_k}"
+                        )
+                    if (
+                        phase_is_commit
+                        and gcs_fault == "permanent_commit"
+                        and gcs_call_counter[0] >= fail_step_k
+                    ):
+                        gcs_failed_during_commit[0] = True
+                        raise RuntimeError(
+                            f"permanent commit gcs fault k={fail_step_k}"
+                        )
+                    with open(local_path, "rb") as f_in:
+                        raw = f_in.read()
+                    blobs[gcs_uri] = raw
+                    if gcs_uri.endswith("/consensus_verdict.json"):
+                        last_uploaded_verdict_by_uri[gcs_uri] = json.loads(
+                            raw.decode("utf-8")
+                        )
+                    if phase_is_commit:
+                        commit_upload_seq.append((gcs_uri, raw))
+                        for pref in (f"{bucket}/promoted", global_prefix):
+                            if gcs_uri.startswith(f"{pref}/"):
+                                touched_alias_in_commit.add(pref)
+
+                # Build real SimpleClientManager and edge client environments (initial + extra)
+                cm = SimpleClientManager()
+                proxies: dict[str, MagicMock] = {}
+                cid_to_sid: dict[str, str] = {}
+                clients: dict[str, clientapp.FedLoRAClient] = {}
+                edge_dirs: dict[str, dict[str, str]] = {}
+                vllm_active: dict[str, bytes] = {}
+                edge_hot_swapped: set[str] = set()
+                edge_rejected_commit: set[str] = set()
+
+                for sid in initial_sids + [extra_sid]:
+                    p = _make_proxy(f"node-{seed}-{sid}")
+                    proxies[sid] = p
+                    cid_to_sid[p.cid] = sid
+                    sroot = os.path.join(case_dir, f"store-{sid}")
+                    dirs = {
+                        "local": os.path.join(sroot, f"store{sid}-local-adapter"),
+                        "global": os.path.join(sroot, "store-fed-lora-round-1"),
+                        "promoted": os.path.join(sroot, "store-fed-lora-promoted"),
+                        "candidate": os.path.join(sroot, "store-fed-lora-candidate"),
+                    }
+                    edge_dirs[sid] = dirs
+                    for k_d in ("local", "global", "promoted"):
+                        os.makedirs(dirs[k_d], exist_ok=True)
+                    with open(
+                        os.path.join(dirs["promoted"], "adapter_model.safetensors"),
+                        "wb",
+                    ) as f_pr:
+                        f_pr.write(prior_bytes)
+                    with open(
+                        os.path.join(dirs["global"], "adapter_model.safetensors"), "wb"
+                    ) as f_gl:
+                        f_gl.write(prior_bytes)
+                    vllm_active[sid] = prior_bytes
+                    clients[sid] = clientapp.FedLoRAClient(
+                        model=None,
+                        tokenizer=None,
+                        train_dataset=[1, 2],
+                        output_dir=dirs["local"],
+                        global_output_dir=dirs["global"],
+                        vllm_url="",
+                        store_id=sid,
+                        mode="federated",
+                        flwr_run_id=run_id,
+                    )
+                    if sid in initial_sids:
+                        cm.register(p)
+
+                def _fast_write_adapter(
+                    *,
+                    model,
+                    tokenizer,
+                    parameters,
+                    target_dir,
+                    local_output_dir,
+                    store_id,
+                    effective_alpha,
+                    aggregation_mode,
+                    base_model,
+                    lora_r,
+                    lora_dropout,
+                    gcs_template_uri=None,
+                ) -> None:
+                    os.makedirs(target_dir, exist_ok=True)
+                    marker_val = float(parameters[0].flat[0]) if parameters else 0.0
+                    payload = f"{run_id}-w{marker_val:.1f}".encode("utf-8")
+                    with open(
+                        os.path.join(target_dir, "adapter_model.safetensors"), "wb"
+                    ) as fw:
+                        fw.write(payload)
+                    with open(
+                        os.path.join(target_dir, "adapter_config.json"),
+                        "w",
+                        encoding="utf-8",
+                    ) as fc:
+                        json.dump({"lora_alpha": effective_alpha}, fc)
+
+                canary_promo_deltas: list[dict] = []
+                commit_promo_deltas: list[dict] = []
+                partial_commits_deltas: list[int] = []
+                indeterminate_commits_deltas: list[int] = []
+                fit_incomplete_deltas: list[int] = []
+
+                def _spy_obs(*args, **kwargs):
+                    if kwargs.get("store_id") != "global":
+                        return {}
+                    upd = kwargs.get("updates") or (args[0] if args else {})
+                    if "canary_promotions_delta" in upd:
+                        if in_commit_phase[0]:
+                            commit_promo_deltas.append(
+                                dict(upd["canary_promotions_delta"])
+                            )
+                        else:
+                            canary_promo_deltas.append(
+                                dict(upd["canary_promotions_delta"])
+                            )
+                    if in_commit_phase[0] and "partial_commits_delta" in upd:
+                        partial_commits_deltas.append(int(upd["partial_commits_delta"]))
+                    if in_commit_phase[0] and "indeterminate_commits_delta" in upd:
+                        indeterminate_commits_deltas.append(
+                            int(upd["indeterminate_commits_delta"])
+                        )
+                    if "fit_cohort_incomplete_delta" in upd:
+                        fit_incomplete_deltas.append(
+                            int(upd["fit_cohort_incomplete_delta"])
+                        )
+                    return {}
+
+                strat = serverapp.FedLoRAStrategy(
+                    num_training_rounds=num_training_rounds,
+                    min_fit_clients=2,
+                    min_evaluate_clients=2,
+                    min_available_clients=2,
+                    flwr_run_id=run_id,
+                    gcs_bucket_prefix=bucket,
+                    global_adapter_gcs_prefix=global_prefix,
+                    alias_publish_max_attempts=2,
+                    alias_publish_backoff_sec=0.0,
+                    initial_parameters=shared_init_params,
+                )
+
+                round_weight_bytes: dict[int, bytes] = {}
+                had_canary_fault_this_seed = False
+                fit_failed_rounds_model: set[int] = set()
+                had_fit_timeout_one = False
+                had_fit_timeout_all = False
+                with (
+                    patch.object(
+                        serverapp, "upload_file_to_gcs", side_effect=_mock_gcs_upload
+                    ),
+                    patch.object(
+                        serverapp._obs, "update_metrics_state", side_effect=_spy_obs
+                    ),
+                    patch.object(serverapp._obs, "emit_cloud_log", return_value=""),
+                    patch.object(
+                        clientapp,
+                        "_write_adapter_directory",
+                        side_effect=_fast_write_adapter,
+                    ),
+                ):
+                    # --- Training + Canary-Stage rounds 1..num_training_rounds ---
+                    for rnum in range(1, num_training_rounds + 1):
+                        current_canary_round[0] = rnum
+                        r_val = float(rnum)
+                        w_arr = [np.full((4, 4), r_val, dtype=np.float32)]
+                        w_bytes = f"{run_id}-w{r_val:.1f}".encode("utf-8")
+                        round_weight_bytes[rnum] = w_bytes
+
+                        fit_ins_list = strat.configure_fit(
+                            rnum, ndarrays_to_parameters(w_arr), cm
+                        )
+                        fit_fault_roll = rng.random()
+                        if fit_fault_roll < 0.07:
+                            # S-6: fit_timeout_one_store — 1 store fails/times out in aggregate_fit
+                            had_fit_timeout_one = True
+                            fit_failed_rounds_model.add(rnum)
+                            prev_g_snap = [a.copy() for a in strat.current_global]
+                            partial_fit_res = [
+                                (
+                                    fit_ins_list[0][0],
+                                    FitRes(
+                                        status=Status(code=Code.OK, message="ok"),
+                                        parameters=ndarrays_to_parameters(w_arr),
+                                        num_examples=10,
+                                        metrics={
+                                            "store_id": cid_to_sid[
+                                                fit_ins_list[0][0].cid
+                                            ],
+                                            "train_loss": 0.4,
+                                        },
+                                    ),
+                                )
+                            ]
+                            agg_p, agg_m = strat.aggregate_fit(
+                                rnum,
+                                partial_fit_res,
+                                [ValueError(f"fit_timeout_one_store r{rnum}")],
+                            )
+                            self.assertIsNone(agg_p)
+                            self.assertEqual(agg_m["verdict"], "REJECT")
+                            self.assertEqual(agg_m["status"], "fit_cohort_incomplete")
+                            self.assertNotIn(rnum, strat._pending_round_artifacts)
+                            np.testing.assert_allclose(
+                                strat.current_global[0], prev_g_snap[0]
+                            )
+                            # S-7: canary MUST NOT run on the previous global adapter!
+                            self.assertEqual(
+                                strat.configure_evaluate(
+                                    rnum, ndarrays_to_parameters(prev_g_snap), cm
+                                ),
+                                [],
+                            )
+                            continue
+                        if fit_fault_roll < 0.13:
+                            # S-7: fit_timeout_all_stores — all stores time out (0 results)
+                            had_fit_timeout_all = True
+                            fit_failed_rounds_model.add(rnum)
+                            prev_g_snap = [a.copy() for a in strat.current_global]
+                            agg_p, agg_m = strat.aggregate_fit(
+                                rnum,
+                                [],
+                                [
+                                    ValueError(f"fit_timeout_all_stores s{i}")
+                                    for i in range(len(fit_ins_list))
+                                ],
+                            )
+                            self.assertIsNone(agg_p)
+                            self.assertEqual(agg_m["verdict"], "REJECT")
+                            self.assertEqual(agg_m["status"], "fit_cohort_incomplete")
+                            self.assertNotIn(rnum, strat._pending_round_artifacts)
+                            self.assertEqual(
+                                strat.configure_evaluate(
+                                    rnum, ndarrays_to_parameters(prev_g_snap), cm
+                                ),
+                                [],
+                            )
+                            continue
+
+                        strat.current_global = [a.copy() for a in w_arr]
+
+                        rdir = os.path.join(case_dir, f"pend-r{rnum}")
+                        os.makedirs(rdir, exist_ok=True)
+                        st_path = os.path.join(rdir, "adapter_model.safetensors")
+                        cfg_path = os.path.join(rdir, "adapter_config.json")
+                        npz_p = os.path.join(rdir, "lora_b_aggregated.npz")
+                        npz_a = os.path.join(rdir, f"round-{rnum}-lora_b.npz")
+                        meta_path = os.path.join(rdir, "metadata.json")
+                        for fp, data in (
+                            (st_path, w_bytes),
+                            (cfg_path, b'{"r":16}'),
+                            (npz_p, w_bytes),
+                            (npz_a, w_bytes),
+                        ):
+                            with open(fp, "wb") as fo:
+                                fo.write(data)
+                        meta_obj = {
+                            "round": rnum,
+                            "status": "staged_candidate_awaiting_canary",
+                        }
+                        with open(meta_path, "w", encoding="utf-8") as fm:
+                            json.dump(meta_obj, fm)
+                        strat._pending_round_artifacts[rnum] = {
+                            "cand_ckpt_dir": rdir,
+                            "npz_primary": npz_p,
+                            "npz_alias": npz_a,
+                            "safetensors_path": st_path,
+                            "adapter_cfg_path": cfg_path,
+                            "metadata_path": meta_path,
+                            "metadata": meta_obj,
+                        }
+
+                        # Occasionally skip aggregate_evaluate on a round
+                        if rng.random() < 0.06:
+                            continue
+
+                        eval_ins_list = strat.configure_evaluate(
+                            rnum, ndarrays_to_parameters(w_arr), cm
+                        )
+                        canary_results = []
+                        canary_failures = []
+                        canary_fail_idx = (
+                            rng.randint(0, len(eval_ins_list) - 1)
+                            if rng.random() < 0.18
+                            else -1
+                        )
+                        canary_has_rpc_fail = rng.random() < 0.10
+                        canary_has_dup_proxy = rng.random() < 0.08
+                        for idx_c, (proxy, eval_ins) in enumerate(eval_ins_list):
+                            sid = cid_to_sid[proxy.cid]
+                            # Run real client canary_stage staging
+                            clients[sid].evaluate(
+                                parameters_to_ndarrays(eval_ins.parameters),
+                                {
+                                    **dict(eval_ins.config),
+                                    "server_round": rnum,
+                                    "canary_gate": False,
+                                },
+                            )
+                            c_pass = 0 if idx_c == canary_fail_idx else 1
+                            canary_results.append(
+                                (
+                                    proxy,
+                                    EvaluateRes(
+                                        status=Status(code=Code.OK, message="ok"),
+                                        loss=0.0 if c_pass == 1 else 1.0,
+                                        num_examples=10,
+                                        metrics={
+                                            "store_id": sid,
+                                            "canary_pass": c_pass,
+                                            "faithfulness_score": 4.5,
+                                        },
+                                    ),
+                                )
+                            )
+                        if canary_has_rpc_fail:
+                            had_canary_fault_this_seed = True
+                            canary_failures.append(
+                                ValueError(f"canary rpc timeout r{rnum}")
+                            )
+                        if canary_has_dup_proxy:
+                            had_canary_fault_this_seed = True
+                            dup_p = _make_proxy(f"dup-{seed}-r{rnum}")
+                            canary_results.append(
+                                (
+                                    dup_p,
+                                    EvaluateRes(
+                                        status=Status(code=Code.OK, message="ok"),
+                                        loss=0.0,
+                                        num_examples=10,
+                                        metrics={
+                                            "store_id": initial_sids[0],
+                                            "canary_pass": 1,
+                                            "faithfulness_score": 4.5,
+                                        },
+                                    ),
+                                )
+                            )
+                        _, agg_can = strat.aggregate_evaluate(
+                            rnum, canary_results, canary_failures
+                        )
+                        if canary_has_rpc_fail or canary_has_dup_proxy:
+                            self.assertEqual(
+                                agg_can["verdict"],
+                                "REJECT",
+                                f"[seed={seed}] Canary RPC failure/duplicate must fail closed to REJECT",
+                            )
+                            self.assertEqual(
+                                strat._round_passed_cids.get(rnum, {}),
+                                {},
+                                f"[seed={seed}] Failed canary round must not populate _round_passed_cids",
+                            )
+
+                    # --- Final promote_commit round ---
+                    in_commit_phase[0] = True
+                    gcs_call_counter[0] = 0
+                    commit_round = num_training_rounds + 1
+                    self.assertEqual(
+                        strat.configure_fit(
+                            commit_round,
+                            ndarrays_to_parameters(
+                                [np.zeros((4, 4), dtype=np.float32)]
+                            ),
+                            cm,
+                        ),
+                        [],
+                    )
+                    if extra_joins:
+                        cm.register(proxies[extra_sid])
+                    if drop_before_commit == "one":
+                        cm.unregister(proxies[initial_sids[-1]])
+                    elif drop_before_commit == "reregister":
+                        rereg_sid = initial_sids[-1]
+                        cm.unregister(proxies[rereg_sid])
+                        p_rereg = _make_proxy(f"node-{seed}-{rereg_sid}-restarted")
+                        cid_to_sid[p_rereg.cid] = rereg_sid
+                        cm.register(p_rereg)
+                    elif drop_before_commit == "all":
+                        for p_rem in list(cm.all().values()):
+                            cm.unregister(p_rem)
+
+                    target_round = num_training_rounds
+                    canary_verdict_before_commit = str(
+                        strat._round_verdicts.get(target_round, "REJECT")
+                    ).upper()
+                    passed_for_target = set(
+                        strat._round_stores.get(target_round, ([], []))[0]
+                    )
+
+                    commit_ins_list = strat.configure_evaluate(
+                        commit_round,
+                        ndarrays_to_parameters(
+                            [np.full((4, 4), 99.0, dtype=np.float32)]
+                        ),
+                        cm,
+                    )
+                    promote_dispatched = bool(
+                        commit_ins_list
+                        and any(
+                            ins.config.get("global_consensus_verdict") == "PROMOTE"
+                            for _, ins in commit_ins_list
+                        )
+                    )
+                    # SuperNode re-registration before commit MUST fail closed pre-dispatch!
+                    if drop_before_commit in ("one", "reregister", "all"):
+                        self.assertFalse(
+                            promote_dispatched,
+                            f"[seed={seed}] drop_before_commit={drop_before_commit} must fail closed before PROMOTE dispatch",
+                        )
+
+                    if promote_dispatched:
+                        for p_disp, _ in commit_ins_list:
+                            self.assertNotEqual(
+                                p_disp.cid,
+                                proxies[extra_sid].cid,
+                                f"[seed={seed}] Extra store {extra_sid} must never be sampled for PROMOTE",
+                            )
+                        # Defense-in-depth: even if extra store directly received that PROMOTE config,
+                        # client guard must reject it, clean candidate, and keep prior adapter
+                        os.makedirs(edge_dirs[extra_sid]["candidate"], exist_ok=True)
+                        with open(
+                            os.path.join(
+                                edge_dirs[extra_sid]["candidate"],
+                                "adapter_model.safetensors",
+                            ),
+                            "wb",
+                        ) as f_ex:
+                            f_ex.write(b"stale-extra-candidate")
+                        _, _, extra_m = clients[extra_sid].evaluate(
+                            parameters_to_ndarrays(commit_ins_list[0][1].parameters),
+                            dict(commit_ins_list[0][1].config),
+                        )
+                        self.assertEqual(extra_m["consensus_verdict"], "REJECT")
+                        self.assertEqual(
+                            extra_m["consensus_source"], "store_not_in_passed_set"
+                        )
+                        edge_rejected_commit.add(extra_sid)
+
+                    commit_results = []
+                    commit_failures = []
+                    model_confirmed: set[str] = set()
+                    model_rejected: set[str] = set()
+                    model_unconfirmed: set[str] = set()
+                    model_lost_after_swap: set[str] = set()
+                    model_dup_or_extra = False
+
+                    if commit_ins_list:
+                        for idx_c, (proxy, eval_ins) in enumerate(commit_ins_list):
+                            sid = cid_to_sid[proxy.cid]
+                            is_promote_cmd = (
+                                eval_ins.config.get("global_consensus_verdict")
+                                == "PROMOTE"
+                            )
+                            if (
+                                is_promote_cmd
+                                and commit_fault == "fail_before_second"
+                                and idx_c == 1
+                            ):
+                                commit_failures.append(
+                                    RuntimeError(f"store-{sid} crashed before evaluate")
+                                )
+                                model_unconfirmed.add(sid)
+                                continue
+                            if (
+                                is_promote_cmd
+                                and commit_fault == "round_timeout_commit"
+                                and idx_c == 1
+                            ):
+                                commit_failures.append(
+                                    ValueError(f"store-{sid} round_timeout TTL expired")
+                                )
+                                model_unconfirmed.add(sid)
+                                continue
+                            if is_promote_cmd and (
+                                (commit_fault == "client_rejects_second" and idx_c == 1)
+                                or commit_fault == "all_clients_reject"
+                            ):
+                                cfg_rej = dict(eval_ins.config)
+                                cfg_rej["global_consensus_verdict"] = "REJECT"
+                                loss_e, n_e, m_e = clients[sid].evaluate(
+                                    parameters_to_ndarrays(eval_ins.parameters), cfg_rej
+                                )
+                                edge_rejected_commit.add(sid)
+                                model_rejected.add(sid)
+                                commit_results.append(
+                                    (
+                                        proxy,
+                                        EvaluateRes(
+                                            status=Status(code=Code.OK, message="ok"),
+                                            loss=loss_e,
+                                            num_examples=n_e,
+                                            metrics=m_e,
+                                        ),
+                                    )
+                                )
+                                continue
+
+                            # Execute REAL client evaluate() (hot-swaps local adapter if PROMOTE!)
+                            loss_e, n_e, m_e = clients[sid].evaluate(
+                                parameters_to_ndarrays(eval_ins.parameters),
+                                dict(eval_ins.config),
+                            )
+                            if m_e.get("consensus_verdict") == "PROMOTE":
+                                edge_hot_swapped.add(sid)
+                                with open(
+                                    os.path.join(
+                                        edge_dirs[sid]["promoted"],
+                                        "adapter_model.safetensors",
+                                    ),
+                                    "rb",
+                                ) as f_act:
+                                    vllm_active[sid] = f_act.read()
+                            else:
+                                edge_rejected_commit.add(sid)
+
+                            # S-1 realistic Flower 1.36 reply-loss AFTER hot-swap!
+                            if is_promote_cmd and (
+                                (commit_fault == "fail_after_hot_swap" and idx_c == 1)
+                                or commit_fault == "all_fail_after_hot_swap"
+                            ):
+                                commit_failures.append(
+                                    ValueError(
+                                        f"REPLY_MESSAGE_UNAVAILABLE store-{sid} after hot-swap"
+                                    )
+                                )
+                                model_unconfirmed.add(sid)
+                                model_lost_after_swap.add(sid)
+                                continue
+
+                            if m_e.get("consensus_verdict") == "PROMOTE":
+                                model_confirmed.add(sid)
+                            else:
+                                model_rejected.add(sid)
+                            ev_res = EvaluateRes(
+                                status=Status(code=Code.OK, message="ok"),
+                                loss=loss_e,
+                                num_examples=n_e,
+                                metrics=m_e,
+                            )
+                            commit_results.append((proxy, ev_res))
+                            if (
+                                is_promote_cmd
+                                and commit_fault == "duplicate_first"
+                                and idx_c == 0
+                            ):
+                                model_dup_or_extra = True
+                                commit_results.append((proxies[extra_sid], ev_res))
+
+                        if (
+                            promote_dispatched
+                            and commit_fault == "rogue_extra_promote_eval"
+                            and edge_hot_swapped
+                        ):
+                            model_dup_or_extra = True
+                            edge_hot_swapped.add(extra_sid)
+                            model_confirmed.add(extra_sid)
+                            with open(
+                                os.path.join(
+                                    edge_dirs[extra_sid]["promoted"],
+                                    "adapter_model.safetensors",
+                                ),
+                                "wb",
+                            ) as f_rg:
+                                f_rg.write(round_weight_bytes[target_round])
+                            vllm_active[extra_sid] = round_weight_bytes[target_round]
+                            commit_results.append(
+                                (
+                                    proxies[extra_sid],
+                                    EvaluateRes(
+                                        status=Status(code=Code.OK, message="ok"),
+                                        loss=0.0,
+                                        num_examples=10,
+                                        metrics={
+                                            "store_id": extra_sid,
+                                            "consensus_verdict": "PROMOTE",
+                                            "status": "rogue",
+                                        },
+                                    ),
+                                )
+                            )
+
+                        loss_commit, agg_commit = strat.aggregate_evaluate(
+                            commit_round, commit_results, commit_failures
+                        )
+                    else:
+                        # Zero clients online -> configure_evaluate already finalized fail-closed
+                        loss_commit = 1.0
+                        agg_commit = {
+                            "verdict": strat._round_verdicts.get(
+                                target_round, "REJECT"
+                            ),
+                            "commit_status": (
+                                "commit_failed_rejected"
+                                if canary_verdict_before_commit == "PROMOTE"
+                                else (
+                                    "fit_cohort_incomplete"
+                                    if target_round in fit_failed_rounds_model
+                                    else "rejected"
+                                )
+                            ),
+                            "promotion_committed": 0,
+                            "partial_commit": 0,
+                            "commit_indeterminate": 0,
+                            "committed_stores": "",
+                            "rejected_stores": "",
+                            "unconfirmed_stores": "",
+                            "alias_publish_status": "skipped",
+                        }
+
+                # ================= GROUND-TRUTH EXPECTED VERDICT =================
+                if (
+                    promote_dispatched
+                    and not commit_failures
+                    and not model_dup_or_extra
+                    and not model_rejected
+                    and model_confirmed == passed_for_target
+                    and len(passed_for_target) >= 2
+                ):
+                    expected_verdict = "PROMOTE"
+                    expected_status = "committed"
+                elif promote_dispatched and (model_unconfirmed or commit_failures):
+                    expected_verdict = "COMMIT_INDETERMINATE"
+                    expected_status = "commit_indeterminate"
+                elif promote_dispatched and model_confirmed:
+                    expected_verdict = "PARTIAL_COMMIT"
+                    if passed_for_target.issubset(model_confirmed) and (
+                        model_dup_or_extra or model_rejected
+                    ):
+                        expected_status = "unexpected_commit"
+                    else:
+                        expected_status = "partial_commit"
+                else:
+                    expected_verdict = "REJECT"
+                    expected_status = (
+                        "commit_failed_rejected"
+                        if canary_verdict_before_commit == "PROMOTE"
+                        else (
+                            "fit_cohort_incomplete"
+                            if target_round in fit_failed_rounds_model
+                            else "rejected"
+                        )
+                    )
+
+                # ================= INVARIANT ASSERTIONS (I1 - I4) =================
+                committed_all = agg_commit["promotion_committed"] == 1
+                self.assertEqual(committed_all, expected_verdict == "PROMOTE")
+                expected_w = round_weight_bytes[target_round]
+
+                # I1: promoted/ and adapters/global/ change ONLY when committed_all,
+                #     and when published hold exact target adapter with PROMOTE verdict written LAST.
+                #     Under alias publish failure, BOTH touched AND untouched prefixes are strictly verified.
+                if committed_all:
+                    self.assertEqual(
+                        edge_hot_swapped,
+                        passed_for_target,
+                        f"[seed={seed}] I1: committed_all requires exact passed store hot-swap",
+                    )
+                    if agg_commit["alias_publish_status"] == "published":
+                        for pref in (f"{bucket}/promoted", global_prefix):
+                            self.assertEqual(
+                                blobs[f"{pref}/adapter_model.safetensors"],
+                                expected_w,
+                                f"[seed={seed}] I1: {pref} weights mismatch",
+                            )
+                            v_doc = json.loads(
+                                blobs[f"{pref}/consensus_verdict.json"].decode("utf-8")
+                            )
+                            self.assertEqual(v_doc["verdict"], "PROMOTE")
+                            self.assertEqual(v_doc["flwr_run_id"], run_id)
+                        # Verify PROMOTE consensus_verdict.json was written strictly LAST
+                        final_two = [u for u, _ in commit_upload_seq[-2:]]
+                        self.assertEqual(
+                            set(final_two),
+                            {
+                                f"{bucket}/promoted/consensus_verdict.json",
+                                f"{global_prefix}/consensus_verdict.json",
+                            },
+                            f"[seed={seed}] I1: alias verdicts must be written last: {final_two}",
+                        )
+                    else:
+                        for pref in (f"{bucket}/promoted", global_prefix):
+                            v_doc = json.loads(
+                                blobs[f"{pref}/consensus_verdict.json"].decode("utf-8")
+                            )
+                            if pref not in touched_alias_in_commit:
+                                # Untouched prefix MUST remain completely on prior run0
+                                self.assertEqual(
+                                    blobs[f"{pref}/adapter_model.safetensors"],
+                                    prior_bytes,
+                                )
+                                self.assertEqual(v_doc["flwr_run_id"], "run0")
+                                self.assertEqual(v_doc["verdict"], "PROMOTE")
+                            else:
+                                # Touched prefix MUST belong to current run_id (never cross-run mix!)
+                                self.assertEqual(
+                                    v_doc["flwr_run_id"],
+                                    run_id,
+                                    f"[seed={seed}] I1: touched {pref} mixed with stale run0 verdict",
+                                )
+                                if (
+                                    blobs[f"{pref}/adapter_model.safetensors"]
+                                    == prior_bytes
+                                ):
+                                    if gcs_fault != "permanent_commit":
+                                        self.assertEqual(
+                                            v_doc["verdict"], "ALIAS_PUBLISH_FAILED"
+                                        )
+                                    else:
+                                        self.assertIn(
+                                            v_doc["verdict"],
+                                            ("PENDING", "ALIAS_PUBLISH_FAILED"),
+                                        )
+                                else:
+                                    self.assertEqual(
+                                        blobs[f"{pref}/adapter_model.safetensors"],
+                                        expected_w,
+                                    )
+                                    if v_doc["verdict"] == "PROMOTE":
+                                        self.assertEqual(
+                                            gcs_fault,
+                                            "permanent_commit",
+                                            f"[seed={seed}] I1: transient failure should have rolled back {pref}",
+                                        )
+                                    else:
+                                        self.assertIn(
+                                            v_doc["verdict"],
+                                            ("PENDING", "ALIAS_PUBLISH_FAILED"),
+                                        )
+                else:
+                    for pref in (f"{bucket}/promoted", global_prefix):
+                        self.assertEqual(
+                            blobs[f"{pref}/adapter_model.safetensors"],
+                            prior_bytes,
+                            f"[seed={seed}] I1: {pref} weights mutated without committed_all",
+                        )
+                        v_doc = json.loads(
+                            blobs[f"{pref}/consensus_verdict.json"].decode("utf-8")
+                        )
+                        self.assertEqual(v_doc["flwr_run_id"], "run0")
+                        self.assertEqual(v_doc["verdict"], "PROMOTE")
+
+                # I2: Truthful recording — exact 4-state verdict, exact non-overlapping store lists,
+                #     zero assertNotEqual weakenings, and exact GCS state check even under GCS faults.
+                self.assertEqual(
+                    agg_commit["verdict"],
+                    expected_verdict,
+                    f"[seed={seed}] I2: verdict mismatch got={agg_commit['verdict']} want={expected_verdict}",
+                )
+                self.assertEqual(agg_commit["commit_status"], expected_status)
+                self.assertEqual(
+                    strat._round_verdicts.get(target_round, "REJECT"),
+                    expected_verdict,
+                )
+                self.assertEqual(
+                    agg_commit["committed_stores"],
+                    ",".join(sorted(model_confirmed)),
+                )
+                self.assertEqual(
+                    agg_commit["rejected_stores"],
+                    ",".join(sorted(model_rejected)),
+                )
+                self.assertEqual(
+                    agg_commit["unconfirmed_stores"],
+                    ",".join(sorted(model_unconfirmed)),
+                )
+                # S-1 truthfulness: NEVER record REJECT while any edge hot-swapped,
+                # and NEVER mislabel a lost-after-hot-swap edge as rejected!
+                if edge_hot_swapped and not committed_all:
+                    self.assertIn(
+                        agg_commit["verdict"],
+                        ("PARTIAL_COMMIT", "COMMIT_INDETERMINATE"),
+                        f"[seed={seed}] I2/S-1: hot-swapped edges {edge_hot_swapped} recorded as {agg_commit['verdict']}!",
+                    )
+                    for lost_sid in model_lost_after_swap:
+                        self.assertIn(lost_sid, model_unconfirmed)
+                        self.assertNotIn(lost_sid, model_rejected)
+
+                r_target_verdict_uri = (
+                    f"{bucket}/round-{target_round}/consensus_verdict.json"
+                )
+                if r_target_verdict_uri in blobs:
+                    rt_doc = json.loads(blobs[r_target_verdict_uri].decode("utf-8"))
+                    # Under ANY GCS fault, verify exact equality with the last successfully uploaded JSON
+                    self.assertEqual(
+                        rt_doc,
+                        last_uploaded_verdict_by_uri[r_target_verdict_uri],
+                    )
+                    if not gcs_failed_during_commit[0]:
+                        if expected_verdict == "PROMOTE":
+                            self.assertEqual(rt_doc["verdict"], "PROMOTE")
+                            self.assertTrue(rt_doc["all_passed"])
+                        elif expected_verdict == "COMMIT_INDETERMINATE":
+                            self.assertEqual(rt_doc["verdict"], "COMMIT_INDETERMINATE")
+                            self.assertEqual(rt_doc["status"], "commit_indeterminate")
+                            self.assertEqual(
+                                rt_doc["committed_stores"], sorted(model_confirmed)
+                            )
+                            self.assertEqual(
+                                rt_doc["rejected_stores"], sorted(model_rejected)
+                            )
+                            self.assertEqual(
+                                rt_doc["unconfirmed_stores"], sorted(model_unconfirmed)
+                            )
+                            self.assertNotIn("failed_stores", rt_doc)
+                            self.assertFalse(rt_doc["promoted_aliases_updated"])
+                        elif expected_verdict == "PARTIAL_COMMIT":
+                            self.assertEqual(rt_doc["verdict"], "PARTIAL_COMMIT")
+                            self.assertEqual(rt_doc["status"], expected_status)
+                            self.assertEqual(
+                                rt_doc["committed_stores"], sorted(model_confirmed)
+                            )
+                            self.assertEqual(
+                                rt_doc["rejected_stores"], sorted(model_rejected)
+                            )
+                            self.assertEqual(rt_doc["unconfirmed_stores"], [])
+                            self.assertNotIn("failed_stores", rt_doc)
+                            self.assertFalse(rt_doc["promoted_aliases_updated"])
+                        else:
+                            # expected_verdict == "REJECT"
+                            if (
+                                target_round in canary_gcs_failed_rounds
+                                and gcs_fault == "permanent_canary"
+                            ):
+                                self.assertIn(rt_doc["verdict"], ("REJECT", "PENDING"))
+                            else:
+                                self.assertEqual(
+                                    rt_doc["verdict"],
+                                    "REJECT",
+                                    f"[seed={seed}] I2: expected exact REJECT in round-{target_round}",
+                                )
+                                if target_round in fit_failed_rounds_model:
+                                    self.assertEqual(
+                                        rt_doc["status"], "fit_cohort_incomplete"
+                                    )
+                                    self.assertEqual(rt_doc["stores_rejected"], [])
+                                    if target_round not in canary_gcs_failed_rounds:
+                                        rt_meta = json.loads(
+                                            blobs[
+                                                f"{bucket}/round-{target_round}/metadata.json"
+                                            ].decode("utf-8")
+                                        )
+                                        self.assertEqual(
+                                            rt_meta["status"], "fit_cohort_incomplete"
+                                        )
+                                        self.assertEqual(
+                                            rt_meta["canary_verdict"], "REJECT"
+                                        )
+                                        self.assertEqual(rt_meta["flwr_run_id"], run_id)
+                            self.assertFalse(rt_doc["all_passed"])
+                            self.assertNotIn("failed_stores", rt_doc)
+
+                # I3: Committed adapters on edges are NEVER deleted; candidate slots cleaned on reject.
+                for sid in initial_sids + [extra_sid]:
+                    p_file = os.path.join(
+                        edge_dirs[sid]["promoted"], "adapter_model.safetensors"
+                    )
+                    self.assertTrue(
+                        os.path.exists(p_file),
+                        f"[seed={seed}] I3: store-{sid} committed adapter deleted!",
+                    )
+                    with open(p_file, "rb") as f_pf:
+                        actual_edge_w = f_pf.read()
+                    if sid in edge_hot_swapped:
+                        self.assertEqual(actual_edge_w, expected_w)
+                        self.assertEqual(vllm_active[sid], expected_w)
+                    else:
+                        self.assertEqual(actual_edge_w, prior_bytes)
+                        self.assertEqual(vllm_active[sid], prior_bytes)
+                    if sid in edge_rejected_commit:
+                        self.assertFalse(
+                            os.path.exists(edge_dirs[sid]["candidate"]),
+                            f"[seed={seed}] I3: store-{sid} candidate not cleaned on reject",
+                        )
+
+                # I4: Promotions, partial_commits, and commit_indeterminate counters emit ONLY on commit!
+                self.assertEqual(
+                    canary_promo_deltas,
+                    [],
+                    f"[seed={seed}] I4: canary_stage incremented promotions counter: {canary_promo_deltas}",
+                )
+                self.assertEqual(
+                    commit_promo_deltas,
+                    [{expected_verdict: 1}],
+                    f"[seed={seed}] I4: commit counter mismatch: got={commit_promo_deltas} want=[{{{expected_verdict!r}: 1}}]",
+                )
+                self.assertEqual(
+                    partial_commits_deltas,
+                    [1] if expected_verdict == "PARTIAL_COMMIT" else [],
+                    f"[seed={seed}] I4: partial_commits_delta mismatch",
+                )
+                self.assertEqual(
+                    indeterminate_commits_deltas,
+                    [1] if expected_verdict == "COMMIT_INDETERMINATE" else [],
+                    f"[seed={seed}] I4: indeterminate_commits_delta mismatch",
+                )
+                self.assertEqual(
+                    fit_incomplete_deltas,
+                    [1] * len(fit_failed_rounds_model),
+                    f"[seed={seed}] I4: fit_cohort_incomplete_delta mismatch",
+                )
+
+                if (
+                    expected_verdict == "PROMOTE"
+                    and agg_commit["alias_publish_status"] == "published"
+                ):
+                    outcome_counts["PROMOTE_published"] += 1
+                elif expected_verdict == "PROMOTE":
+                    outcome_counts["PROMOTE_alias_failed"] += 1
+                elif expected_verdict == "COMMIT_INDETERMINATE":
+                    outcome_counts["COMMIT_INDETERMINATE"] += 1
+                elif expected_verdict == "PARTIAL_COMMIT":
+                    if expected_status == "unexpected_commit":
+                        outcome_counts["UNEXPECTED_COMMIT"] += 1
+                    else:
+                        outcome_counts["PARTIAL_COMMIT"] += 1
+                else:
+                    outcome_counts["REJECT"] += 1
+                if extra_joins:
+                    outcome_counts["extra_store_joined"] += 1
+                if drop_before_commit == "reregister":
+                    outcome_counts["reregister_before_commit"] += 1
+                if had_canary_fault_this_seed:
+                    outcome_counts["canary_failure_or_dup"] += 1
+                if had_fit_timeout_one:
+                    outcome_counts["fit_timeout_one_store"] += 1
+                if had_fit_timeout_all:
+                    outcome_counts["fit_timeout_all_stores"] += 1
+                if model_lost_after_swap:
+                    outcome_counts["reply_lost_after_hot_swap"] += 1
+                if gcs_fault != "none":
+                    outcome_counts["gcs_fault_active"] += 1
+                shutil.rmtree(case_dir, ignore_errors=True)
+
+        # Ensure EVERY outcome class and realistic fault mode was genuinely exercised
+        self.assertGreaterEqual(outcome_counts["PROMOTE_published"], 10)
+        self.assertGreaterEqual(outcome_counts["PROMOTE_alias_failed"], 5)
+        self.assertGreaterEqual(outcome_counts["COMMIT_INDETERMINATE"], 15)
+        self.assertGreaterEqual(outcome_counts["PARTIAL_COMMIT"], 5)
+        self.assertGreaterEqual(outcome_counts["UNEXPECTED_COMMIT"], 5)
+        self.assertGreaterEqual(outcome_counts["REJECT"], 50)
+        self.assertGreaterEqual(outcome_counts["extra_store_joined"], 50)
+        self.assertGreaterEqual(outcome_counts["reregister_before_commit"], 20)
+        self.assertGreaterEqual(outcome_counts["canary_failure_or_dup"], 30)
+        self.assertGreaterEqual(outcome_counts["fit_timeout_one_store"], 15)
+        self.assertGreaterEqual(outcome_counts["fit_timeout_all_stores"], 15)
+        self.assertGreaterEqual(outcome_counts["reply_lost_after_hot_swap"], 8)
+        self.assertGreaterEqual(outcome_counts["gcs_fault_active"], 100)
+        print(f"[B32-StateMachine] {num_cases} cases OK: {outcome_counts}")
+
+    def test_b32_fit_cohort_fail_closed_and_unexpected_commit_status(self):
+        """Verifies Batch 32 S-6/S-7 (aggregate_fit fail-closed on failures, partial cohort by store_id, or 0 results; canary skipped on unstaged round; fed_lora_fit_cohort_incomplete_total + FIT_COHORT_INCOMPLETE log), N-5 (fed_lora_indeterminate_commits_total), and N-6 (unexpected_commit status)."""
+        import observability as obs  # pylint: disable=g-import-not-at-top
+        from flwr.common import EvaluateRes, FitRes
+        from flwr.server.client_manager import SimpleClientManager
+        from flwr.server.client_proxy import ClientProxy
+
+        bucket = "gs://unit-test-bucket/checkpoints"
+        global_prefix = "gs://unit-test-bucket/adapters/global/v1.0-federated"
+
+        def _make_proxy(cid: str) -> MagicMock:
+            p = MagicMock(spec=ClientProxy)
+            p.cid = cid
+            return p
+
+        def _fit_ok(sid: str, val: float = 2.0) -> FitRes:
+            return FitRes(
+                status=Status(code=Code.OK, message="ok"),
+                parameters=ndarrays_to_parameters(
+                    [np.full((4, 4), val, dtype=np.float32)]
+                ),
+                num_examples=10,
+                metrics={"store_id": sid, "train_loss": 0.35},
+            )
+
+        def _pass(sid: str) -> EvaluateRes:
+            return EvaluateRes(
+                status=Status(code=Code.OK, message="ok"),
+                loss=0.0,
+                num_examples=10,
+                metrics={"store_id": sid, "canary_pass": 1, "faithfulness_score": 4.7},
+            )
+
+        def _confirm(sid: str, verdict: str = "PROMOTE") -> EvaluateRes:
+            return EvaluateRes(
+                status=Status(code=Code.OK, message="ok"),
+                loss=0.0 if verdict == "PROMOTE" else 1.0,
+                num_examples=10,
+                metrics={"store_id": sid, "consensus_verdict": verdict, "status": "ok"},
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cm = SimpleClientManager()
+            cp1, cp2, cp3 = (
+                _make_proxy("node-1"),
+                _make_proxy("node-2"),
+                _make_proxy("node-3"),
+            )
+            cm.register(cp1)
+            cm.register(cp2)
+            sf = os.path.join(tmpdir, "b32.json")
+            pf = os.path.join(tmpdir, "b32.prom")
+            orig_upd = obs.update_metrics_state
+            logs_b32: list[dict] = []
+            blobs: dict[str, bytes] = {
+                f"{bucket}/promoted/adapter_model.safetensors": b"prior-w",
+                f"{bucket}/promoted/consensus_verdict.json": json.dumps(
+                    {"flwr_run_id": "run0", "round": 1, "verdict": "PROMOTE"}
+                ).encode("utf-8"),
+                f"{bucket}/round-1/metadata.json": json.dumps(
+                    {
+                        "flwr_run_id": "run0",
+                        "round": 1,
+                        "status": "promoted",
+                        "canary_verdict": "PROMOTE",
+                    }
+                ).encode("utf-8"),
+            }
+            upload_order: list[str] = []
+
+            def _up(lp: str, uri: str) -> None:
+                upload_order.append(uri)
+                with open(lp, "rb") as f_in:
+                    blobs[uri] = f_in.read()
+
+            def _spy_obs(*args, **kwargs):
+                upd = kwargs.get("updates") or (args[0] if args else {})
+                return orig_upd(
+                    updates=upd,
+                    store_id=kwargs.get("store_id", "global"),
+                    cluster_name=kwargs.get("cluster_name"),
+                    state_file=sf,
+                    prom_file=pf,
+                )
+
+            # --- 1. S-6: Partial fit cohort with 1 failure -> fail-closed, no merge, no staging,
+            #        canary skipped, metric + FIT_COHORT_INCOMPLETE ERROR log emitted ---
+            strat = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b32-fit-partial",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            prev_w = [np.full((4, 4), 0.25, dtype=np.float32)]
+            strat._last_promoted_global = [a.copy() for a in prev_w]
+            strat.current_global = [a.copy() for a in prev_w]
+            strat._proxy_to_store["node-2"] = "2"
+
+            with (
+                patch.object(serverapp, "upload_file_to_gcs", side_effect=_up),
+                patch.object(
+                    serverapp._obs, "update_metrics_state", side_effect=_spy_obs
+                ),
+                patch.object(
+                    serverapp._obs,
+                    "emit_cloud_log",
+                    side_effect=lambda **kw: logs_b32.append(kw) or "",
+                ),
+            ):
+                strat.configure_fit(1, ndarrays_to_parameters(prev_w), cm)
+                agg_p, agg_m = strat.aggregate_fit(
+                    1,
+                    [(cp1, _fit_ok("1", val=5.0))],
+                    [ValueError("store-2 fit timeout")],
+                )
+                self.assertIsNone(agg_p)
+                self.assertEqual(agg_m["verdict"], "REJECT")
+                self.assertEqual(agg_m["status"], "fit_cohort_incomplete")
+                self.assertEqual(agg_m["fit_cohort_incomplete"], 1)
+                self.assertEqual(agg_m["stores_returned"], "1")
+                self.assertEqual(agg_m["stores_missing"], "2")
+                self.assertNotIn(1, strat._pending_round_artifacts)
+                np.testing.assert_allclose(strat.current_global[0], prev_w[0])
+                # S-8b + N-8: strict metadata -> canary -> verdict upload order
+                # immediately after fit failure, overwriting stale run0 promoted metadata,
+                # with stores_rejected=[] (canary-only semantics).
+                self.assertEqual(
+                    upload_order,
+                    [
+                        f"{bucket}/round-1/metadata.json",
+                        f"{bucket}/round-1/canary.json",
+                        f"{bucket}/round-1/consensus_verdict.json",
+                    ],
+                )
+                m_doc_fit = json.loads(
+                    blobs[f"{bucket}/round-1/metadata.json"].decode("utf-8")
+                )
+                self.assertEqual(m_doc_fit["flwr_run_id"], "b32-fit-partial")
+                self.assertEqual(m_doc_fit["status"], "fit_cohort_incomplete")
+                self.assertEqual(m_doc_fit["canary_verdict"], "REJECT")
+                self.assertEqual(m_doc_fit["fit_stores_returned"], ["1"])
+                self.assertEqual(m_doc_fit["fit_stores_missing"], ["2"])
+                self.assertFalse(m_doc_fit["promoted_aliases_updated"])
+                c_doc_fit = json.loads(
+                    blobs[f"{bucket}/round-1/canary.json"].decode("utf-8")
+                )
+                self.assertEqual(c_doc_fit["stores_rejected"], [])
+                self.assertEqual(c_doc_fit["fit_stores_returned"], ["1"])
+                self.assertEqual(c_doc_fit["fit_stores_missing"], ["2"])
+                v_doc_fit = json.loads(
+                    blobs[f"{bucket}/round-1/consensus_verdict.json"].decode("utf-8")
+                )
+                self.assertEqual(v_doc_fit["verdict"], "REJECT")
+                self.assertEqual(v_doc_fit["status"], "fit_cohort_incomplete")
+                self.assertEqual(v_doc_fit["stores_rejected"], [])
+                self.assertEqual(v_doc_fit["fit_stores_returned"], ["1"])
+                self.assertEqual(v_doc_fit["fit_stores_missing"], ["2"])
+                self.assertFalse(v_doc_fit["all_passed"])
+
+                # Canary configure_evaluate MUST return [] (S-7: never run canary on old global)
+                self.assertEqual(
+                    strat.configure_evaluate(1, ndarrays_to_parameters(prev_w), cm), []
+                )
+                # Defense-in-depth: even if aggregate_evaluate were invoked directly, still REJECT!
+                _, agg_can_direct = strat.aggregate_evaluate(
+                    1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                )
+                self.assertEqual(agg_can_direct["verdict"], "REJECT")
+                self.assertIn("fit_cohort_incomplete", agg_can_direct["publish_error"])
+
+                # Final promote_commit round dispatches REJECT and preserves fit_cohort_incomplete
+                commit_ins = strat.configure_evaluate(
+                    2, ndarrays_to_parameters(prev_w), cm
+                )
+                for _, ins in commit_ins:
+                    self.assertEqual(ins.config["global_consensus_verdict"], "REJECT")
+                _, agg_c = strat.aggregate_evaluate(
+                    2,
+                    [
+                        (cp1, _confirm("1", verdict="REJECT")),
+                        (cp2, _confirm("2", verdict="REJECT")),
+                    ],
+                    [],
+                )
+                self.assertEqual(agg_c["verdict"], "REJECT")
+                self.assertEqual(agg_c["commit_status"], "fit_cohort_incomplete")
+
+            v_doc = json.loads(
+                blobs[f"{bucket}/round-1/consensus_verdict.json"].decode("utf-8")
+            )
+            self.assertEqual(v_doc["verdict"], "REJECT")
+            self.assertEqual(v_doc["status"], "fit_cohort_incomplete")
+            self.assertEqual(v_doc["stores_rejected"], [])
+            self.assertEqual(v_doc["fit_stores_returned"], ["1"])
+            self.assertEqual(v_doc["fit_stores_missing"], ["2"])
+            self.assertFalse(v_doc["all_passed"])
+            m_doc_after = json.loads(
+                blobs[f"{bucket}/round-1/metadata.json"].decode("utf-8")
+            )
+            self.assertEqual(m_doc_after["status"], "fit_cohort_incomplete")
+            self.assertEqual(m_doc_after["canary_verdict"], "REJECT")
+            self.assertEqual(
+                blobs[f"{bucket}/promoted/adapter_model.safetensors"], b"prior-w"
+            )
+            self.assertTrue(
+                any(
+                    lg.get("event_type") == "FIT_COHORT_INCOMPLETE"
+                    and lg.get("severity") == "ERROR"
+                    and lg.get("metrics", {}).get("stores_returned") == ["1"]
+                    and lg.get("metrics", {}).get("stores_missing") == ["2"]
+                    for lg in logs_b32
+                ),
+                f"Expected FIT_COHORT_INCOMPLETE ERROR log in {logs_b32}",
+            )
+            with open(pf, "r", encoding="utf-8") as f_pf:
+                prom_txt = f_pf.read()
+            self.assertIn(
+                'fed_lora_fit_cohort_incomplete_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 1',
+                prom_txt,
+            )
+            self.assertIn(
+                'fed_lora_indeterminate_commits_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                prom_txt,
+            )
+            obs.reset_stage1_metrics(
+                store_id="global",
+                cluster_name="central-aggregator",
+                state_file=sf,
+                prom_file=pf,
+            )
+            with open(pf, "r", encoding="utf-8") as f_pf2:
+                self.assertIn(
+                    'fed_lora_fit_cohort_incomplete_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 0',
+                    f_pf2.read(),
+                )
+
+            # --- 2. S-6: Partial cohort WITHOUT failures (fewer unique store_ids than min_fit_clients,
+            #        AND duplicate store_id from 2 distinct node_ids) ---
+            strat_dup = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b32-fit-dup-sid",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            with patch.object(serverapp, "upload_file_to_gcs", return_value=None):
+                # 1 unique store replies with 0 failures and 0 duplicates (< min_fit_clients=2) -> kills M27!
+                p_one, m_one = strat_dup.aggregate_fit(
+                    1,
+                    [(cp1, _fit_ok("1"))],
+                    [],
+                )
+                self.assertIsNone(p_one)
+                self.assertEqual(m_one["status"], "fit_cohort_incomplete")
+                self.assertEqual(m_one["verdict"], "REJECT")
+                # Without configure_fit (so _fit_dispatched_rounds is empty), _fit_failed_rounds ALONE
+                # must skip canary_stage configure_evaluate -> kills M29!
+                self.assertEqual(
+                    strat_dup.configure_evaluate(1, ndarrays_to_parameters(prev_w), cm),
+                    [],
+                )
+
+                # 2 proxies both claiming store_id="1", 0 failures -> 1 unique store < 2 -> REJECT!
+                p_dup, m_dup = strat_dup.aggregate_fit(
+                    1,
+                    [(cp1, _fit_ok("1")), (cp2, _fit_ok("1"))],
+                    [],
+                )
+                self.assertIsNone(p_dup)
+                self.assertEqual(m_dup["status"], "fit_cohort_incomplete")
+                self.assertEqual(m_dup["verdict"], "REJECT")
+
+                # 2 unique stores succeed, PLUS 1 failure from a 3rd client -> failures > 0 -> REJECT!
+                strat_fail_extra = serverapp.FedLoRAStrategy(
+                    num_training_rounds=1,
+                    min_fit_clients=2,
+                    min_evaluate_clients=2,
+                    min_available_clients=2,
+                    flwr_run_id="b32-fit-extra-fail",
+                    gcs_bucket_prefix=bucket,
+                    global_adapter_gcs_prefix=global_prefix,
+                )
+                p_ef, m_ef = strat_fail_extra.aggregate_fit(
+                    1,
+                    [(cp1, _fit_ok("1")), (cp2, _fit_ok("2"))],
+                    [ValueError("store-3 fit timeout")],
+                )
+                self.assertIsNone(p_ef)
+                self.assertEqual(m_ef["status"], "fit_cohort_incomplete")
+                self.assertEqual(m_ef["verdict"], "REJECT")
+
+            # --- 3. S-7 / S-8b / N-8: no_candidate_staged skips canary AND writes
+            #        round-1 metadata -> canary -> verdict (strict order), plus direct
+            #        aggregate_evaluate defense-in-depth (kills M32) ---
+            strat_zero = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b32-fit-zero",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            blobs_nc: dict[str, bytes] = {
+                f"{bucket}/round-1/metadata.json": json.dumps(
+                    {"flwr_run_id": "run0", "round": 1, "status": "promoted"}
+                ).encode("utf-8")
+            }
+            nc_order: list[str] = []
+
+            def _up_nc(lp: str, u: str) -> None:
+                nc_order.append(u)
+                with open(lp, "rb") as f_nc:
+                    blobs_nc[u] = f_nc.read()
+
+            with patch.object(serverapp, "upload_file_to_gcs", side_effect=_up_nc):
+                strat_zero.configure_fit(1, ndarrays_to_parameters(prev_w), cm)
+                # Without aggregate_fit staging a candidate, configure_evaluate returns []
+                # and overwrites round-1 metadata -> canary -> verdict with no_candidate_staged.
+                self.assertEqual(
+                    strat_zero.configure_evaluate(
+                        1, ndarrays_to_parameters(prev_w), cm
+                    ),
+                    [],
+                )
+            self.assertEqual(
+                nc_order,
+                [
+                    f"{bucket}/round-1/metadata.json",
+                    f"{bucket}/round-1/canary.json",
+                    f"{bucket}/round-1/consensus_verdict.json",
+                ],
+            )
+            nc_meta = json.loads(
+                blobs_nc[f"{bucket}/round-1/metadata.json"].decode("utf-8")
+            )
+            self.assertEqual(nc_meta["status"], "no_candidate_staged")
+            self.assertEqual(nc_meta["canary_verdict"], "REJECT")
+            self.assertEqual(nc_meta["flwr_run_id"], "b32-fit-zero")
+            nc_verd = json.loads(
+                blobs_nc[f"{bucket}/round-1/consensus_verdict.json"].decode("utf-8")
+            )
+            self.assertEqual(nc_verd["verdict"], "REJECT")
+            self.assertEqual(nc_verd["status"], "no_candidate_staged")
+            self.assertEqual(nc_verd["stores_rejected"], [])
+            # Defense-in-depth (kills M32): direct aggregate_evaluate without prior
+            # configure_evaluate still forces REJECT / no_candidate_staged.
+            strat_no_cand_direct = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b32-no-cand-direct",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            with patch.object(serverapp, "upload_file_to_gcs", return_value=None):
+                strat_no_cand_direct.configure_fit(
+                    1, ndarrays_to_parameters(prev_w), cm
+                )
+                _, agg_no_cand = strat_no_cand_direct.aggregate_evaluate(
+                    1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                )
+                self.assertEqual(agg_no_cand["verdict"], "REJECT")
+                self.assertEqual(agg_no_cand["publish_error"], "no_candidate_staged")
+
+            # --- 4. N-10: Zero-sampled-client configure_fit leaves the exact same
+            #        fail-closed trail as any other fit failure (FIT_COHORT_INCOMPLETE
+            #        ERROR log, counter increment, metadata -> canary -> verdict) ---
+            from flwr.server.client_manager import ClientManager
+
+            empty_cm = MagicMock(spec=ClientManager)
+            empty_cm.num_available.return_value = 0
+            empty_cm.sample.return_value = []
+            sf_n10 = os.path.join(tmpdir, "n10.json")
+            pf_n10 = os.path.join(tmpdir, "n10.prom")
+            n10_logs: list[dict] = []
+            n10_order: list[str] = []
+            n10_blobs: dict[str, bytes] = {
+                f"{bucket}/round-1/metadata.json": json.dumps(
+                    {"flwr_run_id": "run0", "round": 1, "status": "promoted"}
+                ).encode("utf-8")
+            }
+
+            def _up_n10(lp: str, u: str) -> None:
+                n10_order.append(u)
+                with open(lp, "rb") as f_n:
+                    n10_blobs[u] = f_n.read()
+
+            def _spy_n10(*args, **kwargs):
+                upd = kwargs.get("updates") or (args[0] if args else {})
+                return orig_upd(
+                    updates=upd,
+                    store_id=kwargs.get("store_id", "global"),
+                    cluster_name=kwargs.get("cluster_name"),
+                    state_file=sf_n10,
+                    prom_file=pf_n10,
+                )
+
+            strat_n10 = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b33-zero-sample",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            with (
+                patch.object(serverapp, "upload_file_to_gcs", side_effect=_up_n10),
+                patch.object(
+                    serverapp._obs, "update_metrics_state", side_effect=_spy_n10
+                ),
+                patch.object(
+                    serverapp._obs,
+                    "emit_cloud_log",
+                    side_effect=lambda **kw: n10_logs.append(kw) or "",
+                ),
+            ):
+                fit_ins_zero = strat_n10.configure_fit(
+                    1, ndarrays_to_parameters(prev_w), empty_cm
+                )
+                self.assertEqual(fit_ins_zero, [])
+                # Subsequent configure_evaluate returns [] without double-incrementing counter
+                self.assertEqual(
+                    strat_n10.configure_evaluate(1, ndarrays_to_parameters(prev_w), cm),
+                    [],
+                )
+            self.assertEqual(
+                n10_order,
+                [
+                    f"{bucket}/round-1/metadata.json",
+                    f"{bucket}/round-1/canary.json",
+                    f"{bucket}/round-1/consensus_verdict.json",
+                ],
+            )
+            n10_meta = json.loads(
+                n10_blobs[f"{bucket}/round-1/metadata.json"].decode("utf-8")
+            )
+            self.assertEqual(n10_meta["flwr_run_id"], "b33-zero-sample")
+            self.assertEqual(n10_meta["status"], "fit_cohort_incomplete")
+            self.assertEqual(n10_meta["canary_verdict"], "REJECT")
+            self.assertFalse(n10_meta["promoted_aliases_updated"])
+            n10_verd = json.loads(
+                n10_blobs[f"{bucket}/round-1/consensus_verdict.json"].decode("utf-8")
+            )
+            self.assertEqual(n10_verd["verdict"], "REJECT")
+            self.assertEqual(n10_verd["status"], "fit_cohort_incomplete")
+            self.assertEqual(n10_verd["stores_rejected"], [])
+            self.assertEqual(n10_verd["fit_stores_returned"], [])
+            self.assertEqual(n10_verd["fit_stores_missing"], [])
+            self.assertFalse(n10_verd["all_passed"])
+            self.assertTrue(
+                any(
+                    lg.get("event_type") == "FIT_COHORT_INCOMPLETE"
+                    and lg.get("severity") == "ERROR"
+                    for lg in n10_logs
+                ),
+                f"Expected FIT_COHORT_INCOMPLETE ERROR log on zero-client fit: {n10_logs}",
+            )
+            with open(pf_n10, "r", encoding="utf-8") as f_n10p:
+                self.assertIn(
+                    'fed_lora_fit_cohort_incomplete_total{scope="fleet-consensus",store_id="global",cluster_name="central-aggregator"} 1',
+                    f_n10p.read(),
+                )
+
+            # --- 5. N-6: All expected stores confirmed + unexpected/duplicate PROMOTE -> status="unexpected_commit" ---
+            strat_unexp = serverapp.FedLoRAStrategy(
+                num_training_rounds=1,
+                min_fit_clients=2,
+                min_evaluate_clients=2,
+                min_available_clients=2,
+                flwr_run_id="b32-unexpected-commit",
+                gcs_bucket_prefix=bucket,
+                global_adapter_gcs_prefix=global_prefix,
+            )
+            unexp_logs: list[dict] = []
+            blobs_u: dict[str, bytes] = {}
+
+            def _up_u(lp: str, u: str) -> None:
+                with open(lp, "rb") as f_u:
+                    blobs_u[u] = f_u.read()
+
+            with (
+                patch.object(serverapp, "upload_file_to_gcs", side_effect=_up_u),
+                patch.object(
+                    serverapp._obs,
+                    "emit_cloud_log",
+                    side_effect=lambda **kw: unexp_logs.append(kw) or "",
+                ),
+            ):
+                strat_unexp.aggregate_evaluate(
+                    1, [(cp1, _pass("1")), (cp2, _pass("2"))], []
+                )
+                loss_u, agg_u = strat_unexp.aggregate_evaluate(
+                    2,
+                    [(cp1, _confirm("1")), (cp2, _confirm("2")), (cp3, _confirm("3"))],
+                    [],
+                )
+            self.assertEqual(loss_u, 1.0)
+            self.assertEqual(agg_u["verdict"], "PARTIAL_COMMIT")
+            self.assertEqual(agg_u["commit_status"], "unexpected_commit")
+            self.assertEqual(agg_u["unexpected_commit"], 1)
+            self.assertEqual(agg_u["unexpected_committed_stores"], "3")
+            u_doc = json.loads(
+                blobs_u[f"{bucket}/round-1/consensus_verdict.json"].decode("utf-8")
+            )
+            self.assertEqual(u_doc["verdict"], "PARTIAL_COMMIT")
+            self.assertEqual(u_doc["status"], "unexpected_commit")
+            self.assertEqual(u_doc["committed_stores"], ["1", "2", "3"])
+            self.assertEqual(u_doc["expected_stores"], ["1", "2"])
+            self.assertEqual(u_doc["unexpected_committed_stores"], ["3"])
+            self.assertFalse(u_doc["promoted_aliases_updated"])
+            self.assertTrue(
+                any(
+                    lg.get("event_type") == "PROMOTE_PARTIAL_COMMIT"
+                    and lg.get("extra_labels", {}).get("commit_status")
+                    == "unexpected_commit"
+                    and lg.get("metrics", {}).get("unexpected_committed_stores")
+                    == ["3"]
+                    for lg in unexp_logs
+                ),
+                f"Expected PROMOTE_PARTIAL_COMMIT with commit_status=unexpected_commit in {unexp_logs}",
+            )
 
 
 if __name__ == "__main__":

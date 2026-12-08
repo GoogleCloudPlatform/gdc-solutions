@@ -60,6 +60,7 @@ checkpointing
 checksummed
 chgrp
 cicd
+cids
 clientapp
 clientappio
 clippable
@@ -95,10 +96,12 @@ daemonset
 dbname
 dcgm
 dearmor
+dedup
 depl
 devcontainer
 devcontainers
 devnull
+disp
 dockerconfigjson
 dockerfiles
 dockerio
@@ -108,6 +111,7 @@ dsem
 dshm
 dstport
 dtype
+dups
 elif
 endfor
 endif
@@ -117,6 +121,7 @@ envoyproxy
 envsubst
 eosql
 errexit
+esac
 esbenp
 externalsecret
 externalsecrets
@@ -136,6 +141,7 @@ fleetpackages
 flexi
 flpkg
 flwr
+fname
 fnm
 foxundermoon
 fpath
@@ -243,6 +249,7 @@ logit
 logprobs
 logstream
 logwriter
+loras
 lstrip
 makedirs
 malloc
@@ -279,6 +286,7 @@ noninteractive
 nopasswd
 nounits
 nounset
+npza
 numpy
 oauthtoken
 ollama
@@ -308,6 +316,7 @@ pids
 pipefail
 pipx
 pkcs
+pkey
 pkill
 pname
 poddisruptionbudgets
@@ -316,6 +325,7 @@ podmonitorings
 portforward
 ppid
 preconfigured
+predispatch
 preemptible
 prereq
 pretrained
@@ -347,6 +357,7 @@ recorddict
 recordset
 renderingcommit
 renderingerrorcount
+rereg
 resid
 resourcefiles
 resourcegroup
@@ -394,6 +405,7 @@ shellformat
 shfmt
 shlvl
 shtpl
+shutil
 singleuser
 snat
 snated
@@ -406,6 +418,7 @@ sqladmin
 sra
 srd
 sri
+sroot
 sserviceaccount
 sslmode
 sslrootcert
@@ -464,6 +477,7 @@ ttft
 undeployed
 undeploys
 unenroll
+unexp
 ungated
 unquantized
 unrendered
@@ -471,6 +485,7 @@ unroutable
 untar
 untardir
 untargeted
+unvalidated
 upsert
 urlencode
 urllib
@@ -493,6 +508,7 @@ vllm
 vllmsse
 volumeattributesclass
 vxlan
+weakenings
 wfile
 wisa
 writestr

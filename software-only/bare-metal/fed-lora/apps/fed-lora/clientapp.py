@@ -1445,15 +1445,36 @@ def await_or_verify_global_consensus(
             config.get("global-consensus-verdict", ""),
         )
     ).upper()
+    norm_self_store = str(store_id).strip()
     if explicit_verdict in ("PROMOTE", "REJECT"):
         raw_passed = str(config.get("stores_passed", "")).strip()
         raw_rejected = str(config.get("stores_rejected", "")).strip()
+        passed_list = [s.strip() for s in raw_passed.split(",") if s.strip()]
+        rejected_list = [s.strip() for s in raw_rejected.split(",") if s.strip()]
+        if explicit_verdict == "PROMOTE" and (
+            rejected_list or not passed_list or norm_self_store not in passed_list
+        ):
+            logger.warning(
+                "[ConsensusGuard] Rejecting server PROMOTE for round %d:"
+                " store_id='%s' is not in stores_passed=%s (stores_rejected=%s).",
+                server_round,
+                norm_self_store,
+                passed_list,
+                rejected_list,
+            )
+            return {
+                "round": int(server_round),
+                "verdict": "REJECT",
+                "source": "store_not_in_passed_set",
+                "stores_passed": passed_list,
+                "stores_rejected": rejected_list,
+            }
         return {
             "round": int(server_round),
             "verdict": explicit_verdict,
             "source": "server_consensus_config",
-            "stores_passed": [s for s in raw_passed.split(",") if s],
-            "stores_rejected": [s for s in raw_rejected.split(",") if s],
+            "stores_passed": passed_list,
+            "stores_rejected": rejected_list,
         }
 
     current_run_id = str(
@@ -1482,13 +1503,29 @@ def await_or_verify_global_consensus(
                 )
             else:
                 v_str = str(data.get("verdict", "REJECT")).upper()
-                rejected_list = list(data.get("stores_rejected", []) or [])
-                approved = v_str == "PROMOTE" and not rejected_list
+                passed_list = [
+                    str(s).strip()
+                    for s in (data.get("stores_passed", []) or [])
+                    if str(s).strip()
+                ]
+                rejected_list = [
+                    str(s).strip()
+                    for s in (data.get("stores_rejected", []) or [])
+                    if str(s).strip()
+                ]
+                store_eligible = norm_self_store in passed_list
+                approved = v_str == "PROMOTE" and not rejected_list and store_eligible
                 return {
                     "round": int(server_round),
                     "verdict": "PROMOTE" if approved else "REJECT",
-                    "source": "consensus_verdict_path",
-                    "stores_passed": list(data.get("stores_passed", []) or []),
+                    "source": (
+                        "store_not_in_passed_set"
+                        if v_str == "PROMOTE"
+                        and not rejected_list
+                        and not store_eligible
+                        else "consensus_verdict_path"
+                    ),
+                    "stores_passed": passed_list,
                     "stores_rejected": rejected_list,
                 }
         except Exception as exc:
@@ -1505,6 +1542,26 @@ def await_or_verify_global_consensus(
         )
     ).lower() in ("true", "1", "yes")
     if not require_consensus:
+        raw_passed = str(config.get("stores_passed", "")).strip()
+        raw_rejected = str(config.get("stores_rejected", "")).strip()
+        passed_list = [s.strip() for s in raw_passed.split(",") if s.strip()]
+        rejected_list = [s.strip() for s in raw_rejected.split(",") if s.strip()]
+        if rejected_list or (passed_list and norm_self_store not in passed_list):
+            logger.warning(
+                "[ConsensusGuard] Rejecting consensus_disabled PROMOTE for round %d:"
+                " store_id='%s' ineligible for stores_passed=%s (stores_rejected=%s).",
+                server_round,
+                norm_self_store,
+                passed_list,
+                rejected_list,
+            )
+            return {
+                "round": int(server_round),
+                "verdict": "REJECT",
+                "source": "store_not_in_passed_set",
+                "stores_passed": passed_list,
+                "stores_rejected": rejected_list,
+            }
         return {
             "round": int(server_round),
             "verdict": "PROMOTE",
@@ -1550,13 +1607,27 @@ def await_or_verify_global_consensus(
                 srv_doc = None
         if srv_doc is not None:
             v_str = str(srv_doc.get("verdict", "REJECT")).upper()
-            rejected_list = list(srv_doc.get("stores_rejected", []) or [])
-            approved = v_str == "PROMOTE" and not rejected_list
+            passed_list = [
+                str(s).strip()
+                for s in (srv_doc.get("stores_passed", []) or [])
+                if str(s).strip()
+            ]
+            rejected_list = [
+                str(s).strip()
+                for s in (srv_doc.get("stores_rejected", []) or [])
+                if str(s).strip()
+            ]
+            store_eligible = norm_self_store in passed_list
+            approved = v_str == "PROMOTE" and not rejected_list and store_eligible
             return {
                 "round": int(server_round),
                 "verdict": "PROMOTE" if approved else "REJECT",
-                "source": "gcs_server_consensus",
-                "stores_passed": list(srv_doc.get("stores_passed", []) or []),
+                "source": (
+                    "store_not_in_passed_set"
+                    if v_str == "PROMOTE" and not rejected_list and not store_eligible
+                    else "gcs_server_consensus"
+                ),
+                "stores_passed": passed_list,
                 "stores_rejected": rejected_list,
             }
 
@@ -2320,12 +2391,15 @@ class FedLoRAClient(fl.client.NumPyClient):
                 flwr_run_id=self.flwr_run_id,
             )
             if str(consensus_info.get("verdict", "REJECT")).upper() != "PROMOTE":
+                consensus_source = str(consensus_info.get("source", ""))
                 logger.warning(
                     "[ConsensusCommit] Round %d verdict=REJECT (source=%s,"
-                    " stores_rejected=%s) on store_id=%s; cleaning candidate and"
-                    " keeping existing promoted/local adapter.",
+                    " stores_passed=%s, stores_rejected=%s) on store_id=%s;"
+                    " cleaning candidate and keeping existing promoted/local"
+                    " adapter.",
                     target_round,
-                    consensus_info.get("source"),
+                    consensus_source,
+                    consensus_info.get("stores_passed"),
                     consensus_info.get("stores_rejected"),
                     self.store_id,
                 )
@@ -2348,18 +2422,31 @@ class FedLoRAClient(fl.client.NumPyClient):
                     )
                 except Exception:
                     pass
+                rej_status = (
+                    f"rejected_store_not_in_passed_set_{self.global_lora_name}"
+                    if consensus_source == "store_not_in_passed_set"
+                    else f"rejected_promotion_commit_{self.global_lora_name}"
+                )
                 return (
                     1.0,
                     len(self.train_dataset),
                     {
-                        "status": f"rejected_promotion_commit_{self.global_lora_name}",
+                        "status": rej_status,
                         "consensus_verdict": "REJECT",
-                        "consensus_source": str(consensus_info.get("source", "")),
+                        "consensus_source": consensus_source,
                         "canary_pass": 0,
                         "store_id": str(self.store_id),
                         "lora_alpha": effective_alpha,
                     },
                 )
+            logger.info(
+                "[ConsensusCommit] Promoting round %d on store_id=%s"
+                " (source=%s, stores_passed=%s)",
+                target_round,
+                self.store_id,
+                consensus_info.get("source"),
+                consensus_info.get("stores_passed"),
+            )
             if parameters:
                 if self.model is not None:
                     set_lora_b_parameters(self.model, parameters)

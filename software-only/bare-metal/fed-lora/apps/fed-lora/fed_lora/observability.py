@@ -122,8 +122,13 @@ def _default_state(
         "canary_promotions_total": {
             "PROMOTE": 0,
             "REJECT": 0,
+            "PARTIAL_COMMIT": 0,
+            "COMMIT_INDETERMINATE": 0,
         },
         "alias_publish_failures_total": 0,
+        "partial_commits_total": 0,
+        "indeterminate_commits_total": 0,
+        "fit_cohort_incomplete_total": 0,
         "phase_duration_seconds": {
             "vllm_sleep": 0.0,
             "model_load": 0.0,
@@ -279,11 +284,12 @@ def render_openmetrics(state: Dict[str, Any]) -> str:
     # 10. fed_lora_canary_promotions_total
     lines.append(
         "# HELP fed_lora_canary_promotions_total Cumulative count of Two-Phase"
-        " Canary Quarantine verdicts (PROMOTE vs REJECT)."
+        " Canary Quarantine verdicts (PROMOTE, REJECT, PARTIAL_COMMIT,"
+        " COMMIT_INDETERMINATE)."
     )
     lines.append("# TYPE fed_lora_canary_promotions_total counter")
     promo_map = state.get("canary_promotions_total") or {}
-    for verdict in ("PROMOTE", "REJECT"):
+    for verdict in ("PROMOTE", "REJECT", "PARTIAL_COMMIT", "COMMIT_INDETERMINATE"):
         lines.append(
             f'fed_lora_canary_promotions_total{{scope="{fleet_scope}",store_id="{store_id}",cluster_name="{cluster_name}",verdict="{verdict}"}}'
             f" {int(promo_map.get(verdict, 0))}"
@@ -324,6 +330,42 @@ def render_openmetrics(state: Dict[str, Any]) -> str:
     lines.append(
         f'fed_lora_alias_publish_failures_total{{scope="{fleet_scope}",store_id="{store_id}",cluster_name="{cluster_name}"}}'
         f' {int(state.get("alias_publish_failures_total", 0))}'
+    )
+
+    # 14. fed_lora_partial_commits_total
+    lines.append(
+        "# HELP fed_lora_partial_commits_total Cumulative count of"
+        " incomplete promote_commit rounds where all dispatched edges replied"
+        " and a subset confirmed PROMOTE."
+    )
+    lines.append("# TYPE fed_lora_partial_commits_total counter")
+    lines.append(
+        f'fed_lora_partial_commits_total{{scope="{fleet_scope}",store_id="{store_id}",cluster_name="{cluster_name}"}}'
+        f' {int(state.get("partial_commits_total", 0))}'
+    )
+
+    # 15. fed_lora_indeterminate_commits_total
+    lines.append(
+        "# HELP fed_lora_indeterminate_commits_total Cumulative count of"
+        " promote_commit rounds where one or more dispatched edge clusters did"
+        " not return a confirmed reply (state unknown; may have hot-swapped)."
+    )
+    lines.append("# TYPE fed_lora_indeterminate_commits_total counter")
+    lines.append(
+        f'fed_lora_indeterminate_commits_total{{scope="{fleet_scope}",store_id="{store_id}",cluster_name="{cluster_name}"}}'
+        f' {int(state.get("indeterminate_commits_total", 0))}'
+    )
+
+    # 16. fed_lora_fit_cohort_incomplete_total
+    lines.append(
+        "# HELP fed_lora_fit_cohort_incomplete_total Cumulative count of"
+        " training fit rounds that failed closed due to client failures,"
+        " duplicate store IDs, or fewer unique stores than min_fit_clients."
+    )
+    lines.append("# TYPE fed_lora_fit_cohort_incomplete_total counter")
+    lines.append(
+        f'fed_lora_fit_cohort_incomplete_total{{scope="{fleet_scope}",store_id="{store_id}",cluster_name="{cluster_name}"}}'
+        f' {int(state.get("fit_cohort_incomplete_total", 0))}'
     )
 
     return "\n".join(lines) + "\n"
@@ -374,7 +416,13 @@ def update_metrics_state(
                     continue
                 if k == "canary_promotions_delta" and isinstance(v, dict):
                     promo_state = state.setdefault(
-                        "canary_promotions_total", {"PROMOTE": 0, "REJECT": 0}
+                        "canary_promotions_total",
+                        {
+                            "PROMOTE": 0,
+                            "REJECT": 0,
+                            "PARTIAL_COMMIT": 0,
+                            "COMMIT_INDETERMINATE": 0,
+                        },
                     )
                     for verdict_key, delta_val in v.items():
                         inc = max(0, int(delta_val))
@@ -384,7 +432,13 @@ def update_metrics_state(
                     continue
                 if k == "canary_promotions_total" and isinstance(v, dict):
                     promo_state = state.setdefault(
-                        "canary_promotions_total", {"PROMOTE": 0, "REJECT": 0}
+                        "canary_promotions_total",
+                        {
+                            "PROMOTE": 0,
+                            "REJECT": 0,
+                            "PARTIAL_COMMIT": 0,
+                            "COMMIT_INDETERMINATE": 0,
+                        },
                     )
                     for verdict_key, new_val in v.items():
                         prev_val = int(promo_state.get(verdict_key, 0))
@@ -402,6 +456,42 @@ def update_metrics_state(
                 if k == "alias_publish_failures_total":
                     prev_val = int(state.get("alias_publish_failures_total", 0))
                     state["alias_publish_failures_total"] = (
+                        int(v) if reset else max(prev_val, int(v))
+                    )
+                    continue
+                if k == "partial_commits_delta":
+                    inc = max(0, int(v))
+                    state["partial_commits_total"] = (
+                        int(state.get("partial_commits_total", 0)) + inc
+                    )
+                    continue
+                if k == "partial_commits_total":
+                    prev_val = int(state.get("partial_commits_total", 0))
+                    state["partial_commits_total"] = (
+                        int(v) if reset else max(prev_val, int(v))
+                    )
+                    continue
+                if k == "indeterminate_commits_delta":
+                    inc = max(0, int(v))
+                    state["indeterminate_commits_total"] = (
+                        int(state.get("indeterminate_commits_total", 0)) + inc
+                    )
+                    continue
+                if k == "indeterminate_commits_total":
+                    prev_val = int(state.get("indeterminate_commits_total", 0))
+                    state["indeterminate_commits_total"] = (
+                        int(v) if reset else max(prev_val, int(v))
+                    )
+                    continue
+                if k == "fit_cohort_incomplete_delta":
+                    inc = max(0, int(v))
+                    state["fit_cohort_incomplete_total"] = (
+                        int(state.get("fit_cohort_incomplete_total", 0)) + inc
+                    )
+                    continue
+                if k == "fit_cohort_incomplete_total":
+                    prev_val = int(state.get("fit_cohort_incomplete_total", 0))
+                    state["fit_cohort_incomplete_total"] = (
                         int(v) if reset else max(prev_val, int(v))
                     )
                     continue
