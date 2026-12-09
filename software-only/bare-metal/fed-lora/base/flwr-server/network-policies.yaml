@@ -1,0 +1,91 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Central aggregator namespace ingress isolation (fed-lora-aggregator):
+# 1. Default-deny all pod ingress in fed-lora-aggregator.
+# 2. Allow flwr-superlink FleetAPI (:9092) only from edge cluster source CIDR
+#    (YOUR_STORE_CIDR) and Google Cloud Internal Load Balancer health checks
+#    (35.191.0.0/16, 130.211.0.0/22).
+# 3. Allow flwr-superlink OpenMetrics (:9100) only from Google Cloud Managed
+#    Service for Prometheus (GMP) collectors.
+# Control/ExecAPI binds strictly to 127.0.0.1:9093 inside the pod and is
+# never reachable over the cluster network.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/component: aggregator
+    app.kubernetes.io/part-of: fed-lora-poc
+  name: default-deny-ingress
+  namespace: fed-lora-aggregator
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/component: aggregator
+    app.kubernetes.io/part-of: fed-lora-poc
+  name: allow-superlink-fleet-ingress
+  namespace: fed-lora-aggregator
+spec:
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: YOUR_STORE_CIDR
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 130.211.0.0/22
+      ports:
+        - port: 9092
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: flwr-superlink
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/component: aggregator
+    app.kubernetes.io/part-of: fed-lora-poc
+  name: allow-superlink-metrics-ingress
+  namespace: fed-lora-aggregator
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              managed-by: stackdriver
+      ports:
+        - port: 9100
+          protocol: TCP
+  podSelector:
+    matchLabels:
+      app: flwr-superlink
+  policyTypes:
+    - Ingress
